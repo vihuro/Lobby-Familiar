@@ -239,6 +239,28 @@ function getFirstName(user: User | null): string {
   return email ? email.split('@')[0] : '';
 }
 
+const GUEST_WELCOME_TEXT =
+  'Olá! Que bom ter você no Lobby Familiar. Vamos montar juntos o controle financeiro da sua família: contas, gastos fixos, parcelas e quem mais vai acessar.';
+const GUEST_AUTH_TEXT =
+  'Primeiro, entre com sua conta Google abaixo. É ela que mantém seus dados protegidos e só seus.';
+
+function getFamilyNameSuggestion(user: User | null): string {
+  const parts = (user?.displayName || '').trim().split(/\s+/).filter(Boolean);
+  return parts.length >= 2 ? `Família ${parts[parts.length - 1]}` : '';
+}
+
+// Primeira pergunta do onboarding: só o nome do espaço. A escolha PF/PJ vem na mensagem seguinte (prompt da IA).
+function buildAskFamilyNameMessage(
+  user: User | null,
+  intro: string
+): Pick<ChatMessage, 'text' | 'quickReplies'> {
+  const suggestion = getFamilyNameSuggestion(user);
+  return {
+    text: `${intro}\n\nPara começar: que nome você quer dar ao espaço da sua família? Pode ser algo como "Família Silva" ou "Casa da Ana e do João".`,
+    quickReplies: suggestion ? [suggestion] : undefined,
+  };
+}
+
 function normalizeNameKey(value: string): string {
   return value
     .normalize('NFD')
@@ -273,11 +295,10 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         {
           id: 'welcome-signed-in',
           role: 'assistant',
-          text: `Olá${first ? `, ${first}` : ''}! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua família do zero com você — primeiro entendendo sua rotina, depois analisando os extratos que você enviar para detectar contas fixas e montar um resumo completo antes de abrir o painel.\n\nPara começar: como você quer chamar este espaço e vai controlar apenas Pessoa Física (PF) ou também empresa/MEI (PF + PJ)?`,
-          quickReplies: [
-            'Só Pessoa Física (PF)',
-            'Pessoa Física + Empresa (PF e PJ)',
-          ],
+          ...buildAskFamilyNameMessage(
+            user,
+            `Olá${first ? `, ${first}` : ''}! Que bom ter você no Lobby Familiar. Vamos montar juntos o controle financeiro da sua família em poucos passos: algumas perguntas rápidas, depois você me manda seus extratos e eu organizo tudo.`
+          ),
         },
       ];
     }
@@ -285,12 +306,12 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
       {
         id: 'welcome-guest',
         role: 'assistant',
-        text: 'Olá! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua casa do zero com base na sua rotina e nos extratos que conversarmos — organizando contas, lançamentos, recorrências e acessos da família.',
+        text: GUEST_WELCOME_TEXT,
       },
       {
         id: 'auth-step',
         role: 'assistant',
-        text: 'Para criarmos sua base exclusiva e segura, comece vinculando sua conta Google abaixo:',
+        text: GUEST_AUTH_TEXT,
         showAuthCard: true,
       },
     ];
@@ -373,11 +394,10 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           {
             id: `ask-profile-${Date.now()}`,
             role: 'assistant',
-            text: `Perfeito${first ? `, ${first}` : ''}! Sua conta está vinculada. Agora me diga: como você quer chamar este espaço (ex.: "Família Silva", "Casa da Ana e João") e você quer controlar só Pessoa Física (PF) ou também empresa/MEI (PF + PJ)?`,
-            quickReplies: [
-              'Só Pessoa Física (PF)',
-              'Pessoa Física + Empresa (PF e PJ)',
-            ],
+            ...buildAskFamilyNameMessage(
+              user,
+              `Pronto${first ? `, ${first}` : ''}! Sua conta Google está conectada.`
+            ),
           },
         ];
       });
@@ -1248,8 +1268,8 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
       familyMembers.length > 0
         ? `Já registrei ${familyMembers
             .map((m) => (m.relationship ? `${m.name} (${m.relationship})` : m.name))
-            .join(', ')}. Quer adicionar o e-mail Google de alguém ou incluir mais algum familiar?`
-        : 'Agora me diga: mais alguém da sua família faz parte desse controle ou vai acessar o Lobby Familiar com você? Você pode informar nome, parentesco (marido, esposa, filho, filha...) e o e-mail Google da pessoa abaixo, ou seguir só com você por enquanto.';
+            .join(', ')}. Quer incluir mais alguém?`
+        : 'Mais alguém da família vai usar o Lobby Familiar com você? Se sim, preencha os dados da pessoa abaixo. Se não, é só seguir sozinho por enquanto.';
     pushAssistantMessage({
       text: existingNote,
       showFamilyCard: true,
@@ -1427,11 +1447,10 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           {
             id: `reset-welcome-${Date.now()}`,
             role: 'assistant',
-            text: `Tudo limpo${first ? `, ${first}` : ''}! Começando do zero novamente. Como você quer chamar o espaço da sua família e vai controlar apenas Pessoa Física (PF) ou também empresa/MEI (PF + PJ)?`,
-            quickReplies: [
-              'Só Pessoa Física (PF)',
-              'Pessoa Física + Empresa (PF e PJ)',
-            ],
+            ...buildAskFamilyNameMessage(
+              user,
+              `Tudo limpo${first ? `, ${first}` : ''}! Vamos começar do zero.`
+            ),
           },
         ]);
       } else {
@@ -1440,12 +1459,12 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           {
             id: `reset-guest-1-${Date.now()}`,
             role: 'assistant',
-            text: 'Olá! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua casa do zero com base na sua rotina e nos extratos que conversarmos.',
+            text: GUEST_WELCOME_TEXT,
           },
           {
             id: `reset-guest-2-${Date.now()}`,
             role: 'assistant',
-            text: 'Para começar, vincule sua conta Google abaixo:',
+            text: GUEST_AUTH_TEXT,
             showAuthCard: true,
           },
         ]);
