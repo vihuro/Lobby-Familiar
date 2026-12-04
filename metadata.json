@@ -1,0 +1,10 @@
+{
+  "name": "Lobby da Família",
+  "description": "Central compartilhada da família com módulo de Finanças da Família e banco de dados dedicado em nuvem (contas do mês, saldos, extrato, parcelas, comprovantes com IA e lançamentos por voz).",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

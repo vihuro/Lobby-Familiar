@@ -1,0 +1,620 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVES ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string;
+    }
+
+    function callerEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isNonEmptyStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    // Pillar 5: Bounded array guard (size <= 10 + first-element type & size validation)
+    function isValidEmailList(listVal) {
+      return listVal is list &&
+        listVal.size() <= 10 &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() >= 3 && listVal[0].size() <= 120));
+    }
+
+    // Pillar 1: Master Gate parent lookup for single-document access
+    function hasWorkspaceOwner(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function hasWorkspaceAccess(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) && (
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid ||
+        (
+          get(/databases/$(database)/documents/users/$(userId)).data.memberEmails is list &&
+          callerEmail() in get(/databases/$(database)/documents/users/$(userId)).data.memberEmails
+        )
+      );
+    }
+
+    // Authoritative member list match on create (prevents invited members from injecting external emails)
+    function matchesWorkspaceMembers(userId, allowedEmails) {
+      return allowedEmails == get(/databases/$(database)/documents/users/$(userId)).data.memberEmails;
+    }
+
+    // Pillar 8: Zero-get list query guard directly on resource.data
+    function canListWorkspaceDoc(userId) {
+      return isVerifiedUser() && (
+        (request.auth.uid == userId && resource.data.ownerId == request.auth.uid) ||
+        (resource.data.ownerId == userId && resource.data.allowedEmails is list && callerEmail() in resource.data.allowedEmails)
+      );
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidWorkspace(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'familyName', 'profileType', 'onboardingCompleted',
+          'memberEmails', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'familyName', 'profileType', 'onboardingCompleted',
+          'memberEmails', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isStr(data.familyName, 100) &&
+        data.profileType in ['PF', 'PF_PJ'] &&
+        data.onboardingCompleted is bool &&
+        isValidEmailList(data.memberEmails) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFamilyInvite(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ownerName', 'familyName', 'memberName',
+          'email', 'role', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'ownerName', 'familyName', 'memberName',
+          'email', 'role', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isStr(data.ownerName, 100) &&
+        isStr(data.familyName, 100) &&
+        isNonEmptyStr(data.memberName, 100) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.role in ['member'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMetaEntry(data, userId) {
+      return data.keys().hasAll(['ownerId', 'allowedEmails', 'key', 'value', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'allowedEmails', 'key', 'value', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEmailList(data.allowedEmails) &&
+        isNonEmptyStr(data.key, 80) &&
+        isStr(data.value, 240) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAccount(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'allowedEmails', 'label', 'institution', 'entity', 'category',
+          'value', 'openingBalance', 'balanceMode', 'detail',
+          'updatedAtText', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'allowedEmails', 'label', 'institution', 'entity', 'category',
+          'value', 'openingBalance', 'balanceMode', 'detail',
+          'updatedAtText', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEmailList(data.allowedEmails) &&
+        isNonEmptyStr(data.label, 100) &&
+        isStr(data.institution, 100) &&
+        data.entity in ['PF', 'PJ'] &&
+        data.category in [
+          'Conta Corrente',
+          'Investimento',
+          'Reserva',
+          'Benefício / Carteira',
+          'Outro'
+        ] &&
+        data.value is number &&
+        data.openingBalance is number &&
+        data.balanceMode in ['manual', 'computed'] &&
+        isStr(data.detail, 300) &&
+        isStr(data.updatedAtText, 64) &&
+        isStr(data.updatedBy, 120) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'allowedEmails', 'data', 'cashDateIso', 'comp', 'compKey', 'desc',
+          'tipo', 'movementKind', 'transferGroupId', 'accountId',
+          'counterpartyAccountId', 'cat', 'catEnum', 'val', 'ent',
+          'via', 'viaEnum', 'conta', 'formaPagamento', 'isCartao',
+          'status', 'statusEnum', 'origem', 'recurringId', 'installmentId',
+          'obs', 'obsLimpa', 'autor', 'atualizadoPor', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'allowedEmails', 'data', 'cashDateIso', 'comp', 'compKey', 'desc',
+          'tipo', 'movementKind', 'transferGroupId', 'accountId',
+          'counterpartyAccountId', 'cat', 'catEnum', 'val', 'ent',
+          'via', 'viaEnum', 'conta', 'formaPagamento', 'isCartao',
+          'status', 'statusEnum', 'origem', 'recurringId', 'installmentId',
+          'obs', 'obsLimpa', 'autor', 'atualizadoPor', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEmailList(data.allowedEmails) &&
+        isStr(data.data, 24) &&
+        isStr(data.cashDateIso, 16) &&
+        isStr(data.comp, 32) &&
+        isStr(data.compKey, 16) &&
+        isNonEmptyStr(data.desc, 180) &&
+        data.tipo in ['Receita', 'Despesa', 'Liquidação'] &&
+        data.movementKind in ['income', 'expense', 'transfer', 'investment', 'card_invoice'] &&
+        isStr(data.transferGroupId, 80) &&
+        isStr(data.accountId, 80) &&
+        isStr(data.counterpartyAccountId, 80) &&
+        isStr(data.cat, 80) &&
+        isStr(data.catEnum, 80) &&
+        data.val is number && data.val >= 0 &&
+        data.ent in ['PF', 'PJ', 'Neutra'] &&
+        isStr(data.via, 80) &&
+        isStr(data.viaEnum, 80) &&
+        isStr(data.conta, 80) &&
+        isStr(data.formaPagamento, 60) &&
+        data.isCartao is bool &&
+        isStr(data.status, 32) &&
+        data.statusEnum in ['CONFIRMADO', 'PENDENTE', 'PROJETADO'] &&
+        data.origem in ['MANUAL', 'EXPORTADO'] &&
+        isStr(data.recurringId, 80) &&
+        isStr(data.installmentId, 80) &&
+        isStr(data.obs, 500) &&
+        isStr(data.obsLimpa, 500) &&
+        isStr(data.autor, 120) &&
+        isStr(data.atualizadoPor, 120) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRecurring(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'allowedEmails', 'desc', 'tipo', 'cat', 'val', 'diaVencimento',
+          'ent', 'via', 'accountId', 'status', 'obs', 'updatedBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'allowedEmails', 'desc', 'tipo', 'cat', 'val', 'diaVencimento',
+          'ent', 'via', 'accountId', 'status', 'obs', 'updatedBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEmailList(data.allowedEmails) &&
+        isNonEmptyStr(data.desc, 160) &&
+        data.tipo in ['Receita', 'Despesa'] &&
+        isStr(data.cat, 80) &&
+        data.val is number && data.val >= 0 &&
+        isStr(data.diaVencimento, 20) &&
+        isStr(data.ent, 20) &&
+        isStr(data.via, 80) &&
+        isStr(data.accountId, 80) &&
+        isStr(data.status, 32) &&
+        isStr(data.obs, 400) &&
+        isStr(data.updatedBy, 120) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInstallment(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'allowedEmails', 'cartao', 'desc', 'atual', 'total', 'valor',
+          'saldoDevedor', 'fim', 'status', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'allowedEmails', 'cartao', 'desc', 'atual', 'total', 'valor',
+          'saldoDevedor', 'fim', 'status', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEmailList(data.allowedEmails) &&
+        isStr(data.cartao, 80) &&
+        isNonEmptyStr(data.desc, 160) &&
+        data.atual is int && data.atual >= 0 &&
+        data.total is int && data.total >= 1 &&
+        data.valor is number && data.valor >= 0 &&
+        data.saldoDevedor is number && data.saldoDevedor >= 0 &&
+        isStr(data.fim, 32) &&
+        isStr(data.status, 32) &&
+        isStr(data.updatedBy, 120) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'allowedEmails', 'cod', 'conta', 'tipo', 'ent', 'fiscal',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'allowedEmails', 'cod', 'conta', 'tipo', 'ent', 'fiscal',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEmailList(data.allowedEmails) &&
+        isStr(data.cod, 24) &&
+        isNonEmptyStr(data.conta, 100) &&
+        isStr(data.tipo, 24) &&
+        isStr(data.ent, 24) &&
+        isStr(data.fiscal, 80) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditNote(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'allowedEmails', 'risco', 'title', 'val', 'desc', 'status', 'done',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'allowedEmails', 'risco', 'title', 'val', 'desc', 'status', 'done',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEmailList(data.allowedEmails) &&
+        data.risco in ['Alto', 'Médio', 'Baixo'] &&
+        isNonEmptyStr(data.title, 160) &&
+        data.val is number && data.val >= 0 &&
+        isStr(data.desc, 400) &&
+        isStr(data.status, 32) &&
+        data.done is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ==================== FAMILY INVITES ====================
+    match /familyInvites/{inviteId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(inviteId) &&
+        (resource == null || existing().ownerId == request.auth.uid || existing().email == callerEmail());
+      allow list: if isVerifiedUser() &&
+        (resource.data.ownerId == request.auth.uid || resource.data.email == callerEmail());
+      allow create: if isVerifiedUser() &&
+        isValidId(inviteId) &&
+        isValidFamilyInvite(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        hasWorkspaceOwner(request.auth.uid);
+      allow update: if isVerifiedUser() &&
+        isValidId(inviteId) &&
+        isValidFamilyInvite(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'ownerName', 'familyName', 'memberName', 'email', 'role', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() &&
+        isValidId(inviteId) &&
+        (existing().ownerId == request.auth.uid || existing().email == callerEmail());
+    }
+
+    // ==================== WORKSPACE ROOT ====================
+    match /users/{userId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(userId) && (
+          (userId == request.auth.uid && (resource == null || existing().ownerId == request.auth.uid)) ||
+          (resource != null && existing().memberEmails is list && callerEmail() in existing().memberEmails)
+        );
+      allow list: if false;
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidWorkspace(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidWorkspace(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'familyName', 'profileType', 'onboardingCompleted', 'memberEmails', 'updatedAt'
+        ]);
+      allow delete: if false;
+
+      // ==================== META ====================
+      match /meta/{metaId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(metaId) &&
+          (resource == null || existing().ownerId == userId) &&
+          hasWorkspaceAccess(userId);
+        allow list: if canListWorkspaceDoc(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(metaId) &&
+          isValidMetaEntry(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          matchesWorkspaceMembers(userId, incoming().allowedEmails);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(metaId) &&
+          isValidMetaEntry(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          (
+            (isOwner(userId) && matchesWorkspaceMembers(userId, incoming().allowedEmails) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedEmails', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['key', 'value', 'updatedAt'])
+          );
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(metaId) &&
+          existing().ownerId == userId && hasWorkspaceAccess(userId);
+      }
+
+      // ==================== ACCOUNTS ====================
+      match /accounts/{accountId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(accountId) &&
+          (resource == null || existing().ownerId == userId) &&
+          hasWorkspaceAccess(userId);
+        allow list: if canListWorkspaceDoc(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(accountId) &&
+          isValidAccount(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          matchesWorkspaceMembers(userId, incoming().allowedEmails);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(accountId) &&
+          isValidAccount(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          (
+            (isOwner(userId) && matchesWorkspaceMembers(userId, incoming().allowedEmails) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedEmails', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'label', 'institution', 'entity', 'category',
+              'value', 'openingBalance', 'balanceMode', 'detail',
+              'updatedAtText', 'updatedBy', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(accountId) &&
+          existing().ownerId == userId && hasWorkspaceAccess(userId);
+      }
+
+      // ==================== TRANSACTIONS ====================
+      match /transactions/{transactionId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(transactionId) &&
+          (resource == null || existing().ownerId == userId) &&
+          hasWorkspaceAccess(userId);
+        allow list: if canListWorkspaceDoc(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(transactionId) &&
+          isValidTransaction(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          matchesWorkspaceMembers(userId, incoming().allowedEmails);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(transactionId) &&
+          isValidTransaction(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          (
+            (isOwner(userId) && matchesWorkspaceMembers(userId, incoming().allowedEmails) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedEmails', 'updatedAt'])) ||
+            // Action: Quick status toggle
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'statusEnum', 'data', 'cashDateIso', 'origem',
+              'obs', 'obsLimpa', 'atualizadoPor', 'updatedAt'
+            ]) ||
+            // Action: Full transaction edit or split adjustment
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'data', 'cashDateIso', 'comp', 'compKey', 'desc',
+              'tipo', 'movementKind', 'transferGroupId', 'accountId',
+              'counterpartyAccountId', 'cat', 'catEnum', 'val', 'ent',
+              'via', 'viaEnum', 'conta', 'formaPagamento', 'isCartao',
+              'status', 'statusEnum', 'origem', 'recurringId', 'installmentId',
+              'obs', 'obsLimpa', 'autor', 'atualizadoPor', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(transactionId) &&
+          existing().ownerId == userId && hasWorkspaceAccess(userId);
+      }
+
+      // ==================== RECURRINGS ====================
+      match /recurrings/{recurringId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(recurringId) &&
+          (resource == null || existing().ownerId == userId) &&
+          hasWorkspaceAccess(userId);
+        allow list: if canListWorkspaceDoc(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(recurringId) &&
+          isValidRecurring(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          matchesWorkspaceMembers(userId, incoming().allowedEmails);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(recurringId) &&
+          isValidRecurring(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          (
+            (isOwner(userId) && matchesWorkspaceMembers(userId, incoming().allowedEmails) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedEmails', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'desc', 'tipo', 'cat', 'val', 'diaVencimento',
+              'ent', 'via', 'accountId', 'status', 'obs', 'updatedBy', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(recurringId) &&
+          existing().ownerId == userId && hasWorkspaceAccess(userId);
+      }
+
+      // ==================== INSTALLMENTS ====================
+      match /installments/{installmentId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(installmentId) &&
+          (resource == null || existing().ownerId == userId) &&
+          hasWorkspaceAccess(userId);
+        allow list: if canListWorkspaceDoc(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(installmentId) &&
+          isValidInstallment(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          matchesWorkspaceMembers(userId, incoming().allowedEmails);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(installmentId) &&
+          isValidInstallment(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          (
+            (isOwner(userId) && matchesWorkspaceMembers(userId, incoming().allowedEmails) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedEmails', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'cartao', 'desc', 'atual', 'total', 'valor',
+              'saldoDevedor', 'fim', 'status', 'updatedBy', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(installmentId) &&
+          existing().ownerId == userId && hasWorkspaceAccess(userId);
+      }
+
+      // ==================== CATEGORIES ====================
+      match /categories/{categoryId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(categoryId) &&
+          (resource == null || existing().ownerId == userId) &&
+          hasWorkspaceAccess(userId);
+        allow list: if canListWorkspaceDoc(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(categoryId) &&
+          isValidCategory(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          matchesWorkspaceMembers(userId, incoming().allowedEmails);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(categoryId) &&
+          isValidCategory(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          (
+            (isOwner(userId) && matchesWorkspaceMembers(userId, incoming().allowedEmails) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedEmails', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'cod', 'conta', 'tipo', 'ent', 'fiscal', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(categoryId) &&
+          existing().ownerId == userId && hasWorkspaceAccess(userId);
+      }
+
+      // ==================== AUDIT NOTES ====================
+      match /auditNotes/{auditNoteId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(auditNoteId) &&
+          (resource == null || existing().ownerId == userId) &&
+          hasWorkspaceAccess(userId);
+        allow list: if canListWorkspaceDoc(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(auditNoteId) &&
+          isValidAuditNote(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          matchesWorkspaceMembers(userId, incoming().allowedEmails);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(auditNoteId) &&
+          isValidAuditNote(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspaceAccess(userId) &&
+          (
+            (isOwner(userId) && matchesWorkspaceMembers(userId, incoming().allowedEmails) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['allowedEmails', 'updatedAt'])) ||
+            // Action: Toggle done state
+            incoming().diff(existing()).affectedKeys().hasOnly(['done', 'status', 'updatedAt']) ||
+            // Action: Full note edit
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'risco', 'title', 'val', 'desc', 'status', 'done', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(auditNoteId) &&
+          existing().ownerId == userId && hasWorkspaceAccess(userId);
+      }
+    }
+  }
+}

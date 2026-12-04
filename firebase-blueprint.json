@@ -1,0 +1,696 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Root workspace document for a family's isolated financial system, including onboarding status and bounded member email allowlist.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "familyName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "profileType": {
+          "type": "string",
+          "enum": ["PF", "PF_PJ"]
+        },
+        "onboardingCompleted": {
+          "type": "boolean"
+        },
+        "memberEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase verified emails granted access to this family workspace."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "familyName",
+        "profileType",
+        "onboardingCompleted",
+        "memberEmails",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FamilyInvite": {
+      "title": "FamilyInvite",
+      "description": "Lookup record granting a verified family member email discovery access to a shared family workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "familyName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "memberName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "ownerName",
+        "familyName",
+        "memberName",
+        "email",
+        "role",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MetaEntry": {
+      "title": "MetaEntry",
+      "description": "Metadata key-value entry for a family's financial database.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "allowedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
+        },
+        "key": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "allowedEmails", "key", "value", "createdAt", "updatedAt"]
+    },
+    "Account": {
+      "title": "Account",
+      "description": "Bank account, investment, reserve, or benefit balance belonging to a family workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "allowedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "institution": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "entity": {
+          "type": "string",
+          "enum": ["PF", "PJ"]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Conta Corrente",
+            "Investimento",
+            "Reserva",
+            "Benefício / Carteira",
+            "Outro"
+          ]
+        },
+        "value": {
+          "type": "number"
+        },
+        "openingBalance": {
+          "type": "number"
+        },
+        "balanceMode": {
+          "type": "string",
+          "enum": ["manual", "computed"]
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "updatedAtText": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "allowedEmails",
+        "label",
+        "institution",
+        "entity",
+        "category",
+        "value",
+        "openingBalance",
+        "balanceMode",
+        "detail",
+        "updatedAtText",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Financial transaction (income, expense, or settlement) belonging to a family workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "allowedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "cashDateIso": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "comp": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "compKey": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "desc": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "tipo": {
+          "type": "string",
+          "enum": ["Receita", "Despesa", "Liquidação"]
+        },
+        "movementKind": {
+          "type": "string",
+          "enum": ["income", "expense", "transfer", "investment", "card_invoice"]
+        },
+        "transferGroupId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "accountId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "counterpartyAccountId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "cat": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "catEnum": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "val": {
+          "type": "number"
+        },
+        "ent": {
+          "type": "string",
+          "enum": ["PF", "PJ", "Neutra"]
+        },
+        "via": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "viaEnum": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "conta": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "formaPagamento": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "isCartao": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "statusEnum": {
+          "type": "string",
+          "enum": ["CONFIRMADO", "PENDENTE", "PROJETADO"]
+        },
+        "origem": {
+          "type": "string",
+          "enum": ["MANUAL", "EXPORTADO"]
+        },
+        "recurringId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "installmentId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "obs": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "obsLimpa": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "autor": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "atualizadoPor": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "allowedEmails",
+        "data",
+        "cashDateIso",
+        "comp",
+        "compKey",
+        "desc",
+        "tipo",
+        "movementKind",
+        "transferGroupId",
+        "accountId",
+        "counterpartyAccountId",
+        "cat",
+        "catEnum",
+        "val",
+        "ent",
+        "via",
+        "viaEnum",
+        "conta",
+        "formaPagamento",
+        "isCartao",
+        "status",
+        "statusEnum",
+        "origem",
+        "recurringId",
+        "installmentId",
+        "obs",
+        "obsLimpa",
+        "autor",
+        "atualizadoPor",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Recurring": {
+      "title": "Recurring",
+      "description": "Recurring monthly expense or income commitment belonging to a family workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "allowedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
+        },
+        "desc": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "tipo": {
+          "type": "string",
+          "enum": ["Receita", "Despesa"]
+        },
+        "cat": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "val": {
+          "type": "number"
+        },
+        "diaVencimento": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "ent": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "via": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "accountId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "obs": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "allowedEmails",
+        "desc",
+        "tipo",
+        "cat",
+        "val",
+        "diaVencimento",
+        "ent",
+        "via",
+        "accountId",
+        "status",
+        "obs",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Installment": {
+      "title": "Installment",
+      "description": "Credit card installment plan belonging to a family workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "allowedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
+        },
+        "cartao": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "desc": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "atual": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "valor": {
+          "type": "number"
+        },
+        "saldoDevedor": {
+          "type": "number"
+        },
+        "fim": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "allowedEmails",
+        "cartao",
+        "desc",
+        "atual",
+        "total",
+        "valor",
+        "saldoDevedor",
+        "fim",
+        "status",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Chart-of-accounts category belonging to a family workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "allowedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
+        },
+        "cod": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "conta": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "tipo": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "ent": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "fiscal": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "allowedEmails",
+        "cod",
+        "conta",
+        "tipo",
+        "ent",
+        "fiscal",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditNote": {
+      "title": "AuditNote",
+      "description": "Financial audit or reconciliation checklist note belonging to a family workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "allowedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
+        },
+        "risco": {
+          "type": "string",
+          "enum": ["Alto", "Médio", "Baixo"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "val": {
+          "type": "number"
+        },
+        "desc": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "allowedEmails",
+        "risco",
+        "title",
+        "val",
+        "desc",
+        "status",
+        "done",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Family workspace root document with onboarding state and bounded family member email allowlist."
+    },
+    "/familyInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/FamilyInvite" },
+      "description": "Family access invitations allowing invited verified Google accounts to discover their shared family workspace."
+    },
+    "/users/{userId}/meta/{metaId}": {
+      "schema": { "$ref": "#/entities/MetaEntry" },
+      "description": "Database metadata entries scoped to the family workspace."
+    },
+    "/users/{userId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/Account" },
+      "description": "Bank, investment, and benefit accounts scoped to the family workspace."
+    },
+    "/users/{userId}/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Financial transactions scoped to the family workspace."
+    },
+    "/users/{userId}/recurrings/{recurringId}": {
+      "schema": { "$ref": "#/entities/Recurring" },
+      "description": "Recurring commitments scoped to the family workspace."
+    },
+    "/users/{userId}/installments/{installmentId}": {
+      "schema": { "$ref": "#/entities/Installment" },
+      "description": "Installment schedules scoped to the family workspace."
+    },
+    "/users/{userId}/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Chart of accounts categories scoped to the family workspace."
+    },
+    "/users/{userId}/auditNotes/{auditNoteId}": {
+      "schema": { "$ref": "#/entities/AuditNote" },
+      "description": "Audit notes scoped to the family workspace."
+    }
+  }
+}
