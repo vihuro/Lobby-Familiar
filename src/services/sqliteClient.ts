@@ -1,12 +1,15 @@
 import {
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
   getDocs,
+  increment,
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -84,18 +87,29 @@ export interface SqliteStatusSummary {
 }
 
 export type WorkspaceProfileType = 'PF' | 'PF_PJ';
+export type FamilyRole = 'admin' | 'editor' | 'viewer';
+export type FamilyPlan = 'free' | 'pro' | 'enterprise';
+export type FamilyStatus = 'active' | 'suspended';
 
 export interface FamilyMemberRecord {
   id: string;
+  uid?: string;
   name: string;
   email: string;
-  role: 'member';
+  role: FamilyRole;
+  status?: 'active' | 'pending';
 }
 
 export interface WorkspaceProfile {
   workspaceId: string;
+  familyId: string;
   ownerId: string;
   isOwner: boolean;
+  role: FamilyRole;
+  plan: FamilyPlan;
+  status: FamilyStatus;
+  maxMembers: number;
+  memberCount: number;
   familyName: string;
   profileType: WorkspaceProfileType;
   onboardingCompleted: boolean;
@@ -328,12 +342,31 @@ const VALID_MOVEMENT_KINDS = [
 
 type MovementKind = (typeof VALID_MOVEMENT_KINDS)[number];
 
+const FINANCE_LEDGER_ID = 'default';
+
+export const DEFAULT_INVITE_TTL_DAYS = 7;
+
+export const PLAN_MAX_MEMBERS: Record<FamilyPlan, number> = {
+  free: 5,
+  pro: 15,
+  enterprise: 50,
+};
+
+/** Limite padrão do plano free (limite efetivo sempre vem dos dados do documento `families/{familyId}`). */
+export const MAX_FAMILY_SIZE = PLAN_MAX_MEMBERS.free;
+
 interface ActiveWorkspaceContext {
   callerUid: string;
   callerEmail: string;
   workspaceId: string;
+  familyId: string;
   ownerId: string;
   isOwner: boolean;
+  role: FamilyRole;
+  plan: FamilyPlan;
+  status: FamilyStatus;
+  maxMembers: number;
+  memberCount: number;
   familyName: string;
   profileType: WorkspaceProfileType;
   onboardingCompleted: boolean;
@@ -348,6 +381,40 @@ export function resetWorkspaceSessionCache(): void {
   activeWorkspaceCache = null;
 }
 
+function familyDocRef(familyId: string) {
+  return doc(db, 'families', familyId);
+}
+
+function membersColRef(familyId: string) {
+  return collection(db, 'families', familyId, 'members');
+}
+
+function memberDocRef(familyId: string, memberUid: string) {
+  return doc(db, 'families', familyId, 'members', memberUid);
+}
+
+function invitesColRef(familyId: string) {
+  return collection(db, 'families', familyId, 'invites');
+}
+
+function inviteDocRef(familyId: string, inviteId: string) {
+  return doc(db, 'families', familyId, 'invites', inviteId);
+}
+
+function financeColRef(familyId: string, subcollection: string) {
+  return collection(db, 'families', familyId, 'finance', FINANCE_LEDGER_ID, subcollection);
+}
+
+function financeDocRef(familyId: string, subcollection: string, docId: string) {
+  return doc(db, 'families', familyId, 'finance', FINANCE_LEDGER_ID, subcollection, docId);
+}
+
+function financePath(familyId: string, subcollection: string, docId?: string): string {
+  return docId
+    ? `families/${familyId}/finance/${FINANCE_LEDGER_ID}/${subcollection}/${docId}`
+    : `families/${familyId}/finance/${FINANCE_LEDGER_ID}/${subcollection}`;
+}
+
 function requireUid(): string {
   const uid = auth.currentUser?.uid;
   if (!uid) {
@@ -360,10 +427,53 @@ function getCallerEmailLower(): string {
   return (auth.currentUser?.email || '').trim().toLowerCase();
 }
 
-/** Máximo de pessoas por família, incluindo o responsável. */
-export const MAX_FAMILY_SIZE = 5;
+function assertCanWriteFinance(ctx: ActiveWorkspaceContext): void {
+  if (ctx.status !== 'active') {
+    throw new Error('Esta família está temporariamente suspensa para alterações.');
+  }
+  if (ctx.role === 'viewer') {
+    throw new Error('Seu perfil nesta família é somente leitura (viewer).');
+  }
+}
 
-function normalizeEmailList(emails: unknown[]): string[] {
+function normalizeFamilyRole(raw: unknown, fallback: FamilyRole = 'editor'): FamilyRole {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'admin' || s === 'editor' || s === 'viewer') return s;
+  return fallback;
+}
+
+function normalizeFamilyPlan(raw: unknown): FamilyPlan {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'pro' || s === 'enterprise') return s;
+  return 'free';
+}
+
+function normalizeFamilyStatus(raw: unknown): FamilyStatus {
+  return String(raw ?? '').trim().toLowerCase() === 'suspended' ? 'suspended' : 'active';
+}
+
+function resolveMaxMembers(plan: FamilyPlan, storedMaxMembers: unknown): number {
+  const n = Math.trunc(Number(storedMaxMembers));
+  if (Number.isFinite(n) && n >= 1 && n <= 50) return n;
+  return PLAN_MAX_MEMBERS[plan];
+}
+
+function buildInviteExpirationTimestamp(ttlDays = DEFAULT_INVITE_TTL_DAYS): Timestamp {
+  return Timestamp.fromDate(new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000));
+}
+
+function isTimestampInFuture(raw: unknown): boolean {
+  if (!raw) return false;
+  if (raw instanceof Timestamp) {
+    return raw.toMillis() > Date.now();
+  }
+  if (typeof (raw as { toMillis?: () => number }).toMillis === 'function') {
+    return (raw as { toMillis: () => number }).toMillis() > Date.now();
+  }
+  return false;
+}
+
+function normalizeEmailList(emails: unknown[], maxItems = 50): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of emails) {
@@ -374,7 +484,7 @@ function normalizeEmailList(emails: unknown[]): string[] {
     if (seen.has(email)) continue;
     seen.add(email);
     out.push(email);
-    if (out.length >= 10) break;
+    if (out.length >= maxItems) break;
   }
   return out;
 }
@@ -528,10 +638,38 @@ function formatNowBr(): string {
   return `${dd}/${mm}/${yyyy} ${hh}:${mi}`;
 }
 
-async function listOwnedFamilyInvites(ownerId: string): Promise<FamilyMemberRecord[]> {
-  const path = 'familyInvites';
+async function listFamilyMembersForAdmin(
+  familyId: string
+): Promise<FamilyMemberRecord[]> {
+  const path = `families/${familyId}/members`;
   try {
-    const q = query(collection(db, 'familyInvites'), where('ownerId', '==', ownerId));
+    const q = query(membersColRef(familyId), where('familyId', '==', familyId));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          uid: String(data.uid || d.id),
+          name: clampNonEmpty(data.name, 100, 'Familiar'),
+          email: String(data.email || '').trim().toLowerCase(),
+          role: normalizeFamilyRole(data.role, 'viewer'),
+          status: 'active' as const,
+        };
+      })
+      .filter((m) => Boolean(m.email))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+async function listFamilyInvitesForAdmin(
+  familyId: string
+): Promise<Array<FamilyMemberRecord & { acceptedAt: unknown; expiresAt: unknown }>> {
+  const path = `families/${familyId}/invites`;
+  try {
+    const q = query(invitesColRef(familyId), where('familyId', '==', familyId));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => {
@@ -540,7 +678,10 @@ async function listOwnedFamilyInvites(ownerId: string): Promise<FamilyMemberReco
           id: d.id,
           name: clampNonEmpty(data.memberName, 100, 'Familiar'),
           email: String(data.email || '').trim().toLowerCase(),
-          role: 'member' as const,
+          role: normalizeFamilyRole(data.role, 'editor'),
+          status: 'pending' as const,
+          acceptedAt: data.acceptedAt ?? null,
+          expiresAt: data.expiresAt ?? null,
         };
       })
       .filter((m) => Boolean(m.email))
@@ -548,6 +689,120 @@ async function listOwnedFamilyInvites(ownerId: string): Promise<FamilyMemberReco
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
+}
+
+async function loadFamilyDirectoryForAdmin(
+  familyId: string,
+  ownerId: string,
+  callerEmail: string
+): Promise<{ memberEmails: string[]; familyMembers: FamilyMemberRecord[] }> {
+  const [members, invites] = await Promise.all([
+    listFamilyMembersForAdmin(familyId),
+    listFamilyInvitesForAdmin(familyId),
+  ]);
+
+  const activeEmails = new Set(members.map((m) => m.email));
+  const pendingInvites = invites.filter(
+    (inv) => inv.acceptedAt == null && !activeEmails.has(inv.email)
+  );
+
+  const nonOwnerMembers = members.filter((m) => m.uid !== ownerId);
+  const combined: FamilyMemberRecord[] = [
+    ...nonOwnerMembers,
+    ...pendingInvites.map((inv) => ({
+      id: inv.id,
+      name: inv.name,
+      email: inv.email,
+      role: inv.role,
+      status: 'pending' as const,
+    })),
+  ].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+
+  const memberEmails = normalizeEmailList([
+    ...(callerEmail ? [callerEmail] : []),
+    ...members.map((m) => m.email),
+    ...pendingInvites.map((inv) => inv.email),
+  ]);
+
+  return { memberEmails, familyMembers: combined };
+}
+
+async function bootstrapOwnFamilyAtomically(
+  callerUid: string,
+  callerEmail: string
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.set(familyDocRef(callerUid), {
+    ownerId: callerUid,
+    familyName: '',
+    profileType: 'PF',
+    onboardingCompleted: false,
+    plan: 'free',
+    status: 'active',
+    maxMembers: PLAN_MAX_MEMBERS.free,
+    memberCount: 1,
+    lastRemovedMemberUid: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(memberDocRef(callerUid, callerUid), {
+    uid: callerUid,
+    familyId: callerUid,
+    email: callerEmail,
+    name: clampNonEmpty(currentActorLabel(), 100, 'Usuário'),
+    role: 'admin',
+    inviteId: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await batch.commit();
+}
+
+async function buildFamilyContextFromDoc(
+  callerUid: string,
+  callerEmail: string,
+  familyId: string,
+  famData: Record<string, unknown>,
+  role: FamilyRole,
+  ownerName?: string
+): Promise<ActiveWorkspaceContext> {
+  const ownerId = String(famData.ownerId || familyId);
+  const isOwner = ownerId === callerUid;
+  const plan = normalizeFamilyPlan(famData.plan);
+  const status = normalizeFamilyStatus(famData.status);
+  const maxMembers = resolveMaxMembers(plan, famData.maxMembers);
+  const memberCount = safeInt(famData.memberCount, 1, 1);
+  const familyName = clampStr(famData.familyName, 100);
+  const profileType = normalizeProfileType(famData.profileType);
+  const onboardingCompleted = Boolean(famData.onboardingCompleted);
+
+  let memberEmails = callerEmail ? [callerEmail] : [];
+  let familyMembers: FamilyMemberRecord[] = [];
+  if (role === 'admin') {
+    const dir = await loadFamilyDirectoryForAdmin(familyId, ownerId, callerEmail);
+    memberEmails = dir.memberEmails;
+    familyMembers = dir.familyMembers;
+  }
+
+  return {
+    callerUid,
+    callerEmail,
+    workspaceId: familyId,
+    familyId,
+    ownerId,
+    isOwner,
+    role,
+    plan,
+    status,
+    maxMembers,
+    memberCount,
+    familyName,
+    profileType,
+    onboardingCompleted,
+    memberEmails,
+    familyMembers,
+    ownerName,
+  };
 }
 
 async function resolveWorkspaceContext(
@@ -564,136 +819,150 @@ async function resolveWorkspaceContext(
     return activeWorkspaceCache;
   }
 
-  const ownWsPath = `users/${callerUid}`;
-  const ownWsRef = doc(db, 'users', callerUid);
+  const ownFamilyPath = `families/${callerUid}`;
 
   try {
-    const ownSnap = await getDoc(ownWsRef);
+    const ownSnap = await getDoc(familyDocRef(callerUid));
     const ownData = ownSnap.exists()
       ? (ownSnap.data() as Record<string, unknown>)
       : null;
-
     const ownCompleted = ownData ? Boolean(ownData.onboardingCompleted) : false;
 
-    // If caller hasn't completed their own workspace yet, check if they were invited to a family workspace
-    if (!ownCompleted && callerEmail) {
-      const inviteQuery = query(
-        collection(db, 'familyInvites'),
-        where('email', '==', callerEmail)
-      );
-      const inviteSnap = await getDocs(inviteQuery);
-      for (const invDoc of inviteSnap.docs) {
-        const inv = invDoc.data() as Record<string, unknown>;
-        const targetOwnerId = String(inv.ownerId || '').trim();
-        if (!targetOwnerId || targetOwnerId === callerUid) continue;
-        try {
-          const sharedRef = doc(db, 'users', targetOwnerId);
-          const sharedSnap = await getDoc(sharedRef);
-          if (sharedSnap.exists()) {
-            const sharedData = sharedSnap.data() as Record<string, unknown>;
-            const rawSharedEmails = Array.isArray(sharedData.memberEmails)
-              ? sharedData.memberEmails.filter(
-                  (e): e is string => typeof e === 'string'
-                )
-              : [];
-            const sharedEmails = normalizeEmailList(rawSharedEmails);
-            if (sharedEmails.includes(callerEmail)) {
-              const ctx: ActiveWorkspaceContext = {
+    // 1. If caller has not completed their own family onboarding, check existing shared memberships first
+    if (!ownCompleted) {
+      try {
+        const membershipsSnap = await getDocs(
+          query(collectionGroup(db, 'members'), where('uid', '==', callerUid))
+        );
+        for (const memDoc of membershipsSnap.docs) {
+          const memData = memDoc.data() as Record<string, unknown>;
+          const targetFamilyId = String(memData.familyId || '').trim();
+          if (!targetFamilyId || targetFamilyId === callerUid) continue;
+          try {
+            const famSnap = await getDoc(familyDocRef(targetFamilyId));
+            if (famSnap.exists()) {
+              const famData = famSnap.data() as Record<string, unknown>;
+              const role = normalizeFamilyRole(memData.role, 'viewer');
+              const ctx = await buildFamilyContextFromDoc(
                 callerUid,
                 callerEmail,
-                workspaceId: targetOwnerId,
-                ownerId: targetOwnerId,
-                isOwner: false,
-                familyName: clampStr(
-                  sharedData.familyName || inv.familyName || 'Lobby Familiar',
-                  100
-                ),
-                profileType: normalizeProfileType(sharedData.profileType),
-                onboardingCompleted: true,
-                memberEmails: rawSharedEmails,
-                familyMembers: [],
-                ownerName: clampStr(inv.ownerName, 100) || undefined,
-              };
+                targetFamilyId,
+                famData,
+                role
+              );
               activeWorkspaceCache = ctx;
               return ctx;
             }
+          } catch {
+            // Ignore families that are no longer readable
+          }
+        }
+      } catch {
+        // Ignore if collectionGroup index is unavailable; continue to invite check / own family
+      }
+
+      // 2. Check pending unexpired invites addressed to caller's verified email and accept atomically
+      if (callerEmail) {
+        try {
+          const inviteSnap = await getDocs(
+            query(collectionGroup(db, 'invites'), where('email', '==', callerEmail))
+          );
+          for (const invDoc of inviteSnap.docs) {
+            const inv = invDoc.data() as Record<string, unknown>;
+            const targetFamilyId = String(inv.familyId || '').trim();
+            if (!targetFamilyId || targetFamilyId === callerUid) continue;
+            if (inv.acceptedAt != null) continue;
+            if (!isTimestampInFuture(inv.expiresAt)) continue;
+            const inviteRole = normalizeFamilyRole(inv.role, 'editor');
+            try {
+              const batch = writeBatch(db);
+              batch.set(memberDocRef(targetFamilyId, callerUid), {
+                uid: callerUid,
+                familyId: targetFamilyId,
+                email: callerEmail,
+                name: clampNonEmpty(inv.memberName || currentActorLabel(), 100, 'Familiar'),
+                role: inviteRole,
+                inviteId: invDoc.id,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              batch.update(inviteDocRef(targetFamilyId, invDoc.id), {
+                acceptedAt: serverTimestamp(),
+                acceptedBy: callerUid,
+                updatedAt: serverTimestamp(),
+              });
+              batch.update(familyDocRef(targetFamilyId), {
+                memberCount: increment(1),
+                updatedAt: serverTimestamp(),
+              });
+              await batch.commit();
+
+              const famSnap = await getDoc(familyDocRef(targetFamilyId));
+              if (famSnap.exists()) {
+                const ctx = await buildFamilyContextFromDoc(
+                  callerUid,
+                  callerEmail,
+                  targetFamilyId,
+                  famSnap.data() as Record<string, unknown>,
+                  inviteRole,
+                  clampStr(inv.ownerName, 100) || undefined
+                );
+                activeWorkspaceCache = ctx;
+                return ctx;
+              }
+            } catch {
+              // Ignore expired, full-capacity, or revoked invite
+            }
           }
         } catch {
-          // Ignore stale invite whose workspace cannot be read
+          // Ignore invite lookup errors when no invites exist
         }
       }
     }
 
-    // Ensure caller's own workspace exists and conforms to the latest schema
-    const defaultMemberEmails = callerEmail ? [callerEmail] : [];
-    let familyName = '';
-    let profileType: WorkspaceProfileType = 'PF';
-    let onboardingCompleted = false;
-    let memberEmails: string[] = defaultMemberEmails;
-
+    // 3. Ensure caller's own family exists (atomic batch creating family + owner admin member)
     if (!ownSnap.exists()) {
-      await setDoc(ownWsRef, {
-        ownerId: callerUid,
-        familyName: '',
-        profileType: 'PF',
-        onboardingCompleted: false,
-        memberEmails: defaultMemberEmails,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else if (ownData) {
-      const hasNewSchema =
-        typeof ownData.familyName === 'string' &&
-        (ownData.profileType === 'PF' || ownData.profileType === 'PF_PJ') &&
-        typeof ownData.onboardingCompleted === 'boolean' &&
-        Array.isArray(ownData.memberEmails);
-
-      familyName = clampStr(ownData.familyName, 100);
-      profileType = normalizeProfileType(ownData.profileType);
-      onboardingCompleted = Boolean(ownData.onboardingCompleted);
-      const storedRawEmails = Array.isArray(ownData.memberEmails)
-        ? ownData.memberEmails
-        : [];
-      const storedNormalizedEmails = normalizeEmailList(storedRawEmails);
-      memberEmails =
-        callerEmail && !storedNormalizedEmails.includes(callerEmail)
-          ? normalizeEmailList([callerEmail, ...storedNormalizedEmails])
-          : storedNormalizedEmails;
-
-      const emailsMatchStored =
-        Array.isArray(ownData.memberEmails) &&
-        ownData.memberEmails.length === memberEmails.length &&
-        ownData.memberEmails.every((item, idx) => item === memberEmails[idx]);
-
-      if (!hasNewSchema || !emailsMatchStored) {
-        await updateDoc(ownWsRef, {
-          familyName,
-          profileType,
-          onboardingCompleted,
-          memberEmails,
-          updatedAt: serverTimestamp(),
-        });
-      }
+      await bootstrapOwnFamilyAtomically(callerUid, callerEmail);
+      const createdSnap = await getDoc(familyDocRef(callerUid));
+      const createdData = createdSnap.exists()
+        ? (createdSnap.data() as Record<string, unknown>)
+        : {
+            ownerId: callerUid,
+            familyName: '',
+            profileType: 'PF',
+            onboardingCompleted: false,
+            plan: 'free',
+            status: 'active',
+            maxMembers: PLAN_MAX_MEMBERS.free,
+            memberCount: 1,
+          };
+      const ctx = await buildFamilyContextFromDoc(
+        callerUid,
+        callerEmail,
+        callerUid,
+        createdData,
+        'admin'
+      );
+      activeWorkspaceCache = ctx;
+      return ctx;
     }
 
-    const familyMembers = await listOwnedFamilyInvites(callerUid);
+    const ownMemberSnap = await getDoc(memberDocRef(callerUid, callerUid));
+    const ownRole: FamilyRole = ownMemberSnap.exists()
+      ? normalizeFamilyRole((ownMemberSnap.data() as Record<string, unknown>).role, 'admin')
+      : 'admin';
 
-    const ctx: ActiveWorkspaceContext = {
+    const ctx = await buildFamilyContextFromDoc(
       callerUid,
       callerEmail,
-      workspaceId: callerUid,
-      ownerId: callerUid,
-      isOwner: true,
-      familyName,
-      profileType,
-      onboardingCompleted,
-      memberEmails,
-      familyMembers,
-    };
+      callerUid,
+      ownData || {},
+      ownRole
+    );
     activeWorkspaceCache = ctx;
     return ctx;
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, ownWsPath);
+    handleFirestoreError(err, OperationType.WRITE, ownFamilyPath);
   }
 }
 
@@ -703,8 +972,14 @@ export async function fetchWorkspaceProfile(
   const ctx = await resolveWorkspaceContext(forceRefresh);
   return {
     workspaceId: ctx.workspaceId,
+    familyId: ctx.familyId,
     ownerId: ctx.ownerId,
     isOwner: ctx.isOwner,
+    role: ctx.role,
+    plan: ctx.plan,
+    status: ctx.status,
+    maxMembers: ctx.maxMembers,
+    memberCount: ctx.memberCount,
     familyName: ctx.familyName,
     profileType: ctx.profileType,
     onboardingCompleted: ctx.onboardingCompleted,
@@ -715,9 +990,10 @@ export async function fetchWorkspaceProfile(
 }
 
 async function touchLastUpdated(ctx: ActiveWorkspaceContext): Promise<void> {
-  const wsId = ctx.workspaceId;
-  const metaPath = `users/${wsId}/meta/last_updated_at`;
-  const ref = doc(db, 'users', wsId, 'meta', 'last_updated_at');
+  if (ctx.role === 'viewer') return;
+  const familyId = ctx.familyId;
+  const metaPath = financePath(familyId, 'meta', 'last_updated_at');
+  const ref = financeDocRef(familyId, 'meta', 'last_updated_at');
   try {
     const existing = await getDoc(ref);
     const nowIso = new Date().toISOString();
@@ -729,8 +1005,7 @@ async function touchLastUpdated(ctx: ActiveWorkspaceContext): Promise<void> {
       });
     } else {
       await setDoc(ref, {
-        ownerId: wsId,
-        allowedEmails: ctx.memberEmails,
+        familyId,
         key: 'last_updated_at',
         value: nowIso,
         createdAt: serverTimestamp(),
@@ -747,18 +1022,22 @@ async function seedDefaultCategoriesIfEmpty(
   metaMap: Record<string, string>,
   existingCategoriesCount: number
 ): Promise<boolean> {
-  if (existingCategoriesCount > 0 || metaMap.initialized === 'true') {
+  if (
+    ctx.role === 'viewer' ||
+    ctx.status !== 'active' ||
+    existingCategoriesCount > 0 ||
+    metaMap.initialized === 'true'
+  ) {
     return false;
   }
-  const wsId = ctx.workspaceId;
-  const batchPath = `users/${wsId}/categories`;
+  const familyId = ctx.familyId;
+  const batchPath = financePath(familyId, 'categories');
   try {
     const batch = writeBatch(db);
     for (const cat of DEFAULT_CATEGORIES) {
-      const catRef = doc(db, 'users', wsId, 'categories', cat.id);
+      const catRef = financeDocRef(familyId, 'categories', cat.id);
       batch.set(catRef, {
-        ownerId: wsId,
-        allowedEmails: ctx.memberEmails,
+        familyId,
         cod: cat.cod,
         conta: cat.conta,
         tipo: cat.tipo,
@@ -768,28 +1047,25 @@ async function seedDefaultCategoriesIfEmpty(
         updatedAt: serverTimestamp(),
       });
     }
-    const initRef = doc(db, 'users', wsId, 'meta', 'initialized');
+    const initRef = financeDocRef(familyId, 'meta', 'initialized');
     batch.set(initRef, {
-      ownerId: wsId,
-      allowedEmails: ctx.memberEmails,
+      familyId,
       key: 'initialized',
       value: 'true',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    const verRef = doc(db, 'users', wsId, 'meta', 'schema_version');
+    const verRef = financeDocRef(familyId, 'meta', 'schema_version');
     batch.set(verRef, {
-      ownerId: wsId,
-      allowedEmails: ctx.memberEmails,
+      familyId,
       key: 'schema_version',
-      value: 'firestore-v2',
+      value: 'firestore-v3-families',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    const updatedRef = doc(db, 'users', wsId, 'meta', 'last_updated_at');
+    const updatedRef = financeDocRef(familyId, 'meta', 'last_updated_at');
     batch.set(updatedRef, {
-      ownerId: wsId,
-      allowedEmails: ctx.memberEmails,
+      familyId,
       key: 'last_updated_at',
       value: new Date().toISOString(),
       createdAt: serverTimestamp(),
@@ -802,21 +1078,15 @@ async function seedDefaultCategoriesIfEmpty(
   }
 }
 
-async function listUserCollection<T = Record<string, unknown>>(
+async function listFamilyFinanceCollection<T = Record<string, unknown>>(
   ctx: ActiveWorkspaceContext,
   subcollection: string
 ): Promise<Array<{ id: string; data: T }>> {
-  const wsId = ctx.workspaceId;
-  const path = `users/${wsId}/${subcollection}`;
+  const familyId = ctx.familyId;
+  const path = financePath(familyId, subcollection);
   try {
-    const colRef = collection(db, 'users', wsId, subcollection);
-    const q = ctx.isOwner
-      ? query(colRef, where('ownerId', '==', wsId))
-      : query(
-          colRef,
-          where('ownerId', '==', wsId),
-          where('allowedEmails', 'array-contains', ctx.callerEmail)
-        );
+    const colRef = financeColRef(familyId, subcollection);
+    const q = query(colRef, where('familyId', '==', familyId));
     const snap = await getDocs(q);
     return snap.docs.map((d) => ({ id: d.id, data: d.data() as T }));
   } catch (err) {
@@ -844,8 +1114,7 @@ async function commitBatchedOps(
 }
 
 function buildTransactionDocFields(
-  wsId: string,
-  allowedEmails: string[],
+  familyId: string,
   payload: Record<string, unknown>,
   fallbackActor?: string
 ) {
@@ -895,8 +1164,7 @@ function buildTransactionDocFields(
   const autor = clampStr(payload.autor || actor, 120);
 
   return {
-    ownerId: wsId,
-    allowedEmails,
+    familyId,
     data: dataBr,
     cashDateIso,
     comp,
@@ -937,8 +1205,7 @@ function buildTransactionDocFields(
 }
 
 function buildAccountDocFields(
-  wsId: string,
-  allowedEmails: string[],
+  familyId: string,
   payload: Record<string, unknown>,
   fallbackActor?: string
 ) {
@@ -966,8 +1233,7 @@ function buildAccountDocFields(
   );
 
   return {
-    ownerId: wsId,
-    allowedEmails,
+    familyId,
     label,
     institution,
     entity,
@@ -982,8 +1248,7 @@ function buildAccountDocFields(
 }
 
 function buildRecurringDocFields(
-  wsId: string,
-  allowedEmails: string[],
+  familyId: string,
   payload: Record<string, unknown>,
   fallbackActor?: string
 ) {
@@ -993,8 +1258,7 @@ function buildRecurringDocFields(
       ? 'Receita'
       : 'Despesa';
   return {
-    ownerId: wsId,
-    allowedEmails,
+    familyId,
     desc: clampNonEmpty(payload.desc, 160, 'Recorrência'),
     tipo,
     cat: clampStr(payload.cat || 'Outros', 80) || 'Outros',
@@ -1013,8 +1277,7 @@ function buildRecurringDocFields(
 }
 
 function buildInstallmentDocFields(
-  wsId: string,
-  allowedEmails: string[],
+  familyId: string,
   payload: Record<string, unknown>,
   fallbackActor?: string
 ) {
@@ -1029,8 +1292,7 @@ function buildInstallmentDocFields(
       : computedSaldo;
 
   return {
-    ownerId: wsId,
-    allowedEmails,
+    familyId,
     cartao: clampStr(payload.cartao || 'Cartão', 80),
     desc: clampNonEmpty(payload.desc, 160, 'Parcelamento'),
     atual,
@@ -1060,7 +1322,7 @@ export async function fetchSqliteStatus(
     snapshot.installments.length > 0;
   return {
     hasData,
-    dbVersion: snapshot.meta.schema_version || 'firestore-v1',
+    dbVersion: snapshot.meta.schema_version || 'firestore-v3-families',
     accountsCount: snapshot.accounts.length,
     transactionsCount: snapshot.transactions.length,
     recurringsCount: snapshot.recurrings.length,
@@ -1085,13 +1347,13 @@ export async function fetchSqliteState(
     catDocs,
     auditDocs,
   ] = await Promise.all([
-    listUserCollection<Record<string, unknown>>(ctx, 'meta'),
-    listUserCollection<Record<string, unknown>>(ctx, 'accounts'),
-    listUserCollection<Record<string, unknown>>(ctx, 'transactions'),
-    listUserCollection<Record<string, unknown>>(ctx, 'recurrings'),
-    listUserCollection<Record<string, unknown>>(ctx, 'installments'),
-    listUserCollection<Record<string, unknown>>(ctx, 'categories'),
-    listUserCollection<Record<string, unknown>>(ctx, 'auditNotes'),
+    listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'meta'),
+    listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'accounts'),
+    listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'transactions'),
+    listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'recurrings'),
+    listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'installments'),
+    listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'categories'),
+    listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'auditNotes'),
   ]);
 
   const meta: Record<string, string> = {};
@@ -1106,9 +1368,9 @@ export async function fetchSqliteState(
   let finalCatDocs = catDocs;
   const seeded = await seedDefaultCategoriesIfEmpty(ctx, meta, catDocs.length);
   if (seeded) {
-    finalCatDocs = await listUserCollection<Record<string, unknown>>(ctx, 'categories');
+    finalCatDocs = await listFamilyFinanceCollection<Record<string, unknown>>(ctx, 'categories');
     meta.initialized = 'true';
-    meta.schema_version = 'firestore-v2';
+    meta.schema_version = 'firestore-v3-families';
     meta.last_updated_at = new Date().toISOString();
   }
 
@@ -1234,12 +1496,13 @@ export async function createSqliteTransaction(
   payload: Record<string, unknown>
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const id = sanitizeDocId(payload.id, 'tx');
-  const docPath = `users/${wsId}/transactions/${id}`;
-  const fields = buildTransactionDocFields(wsId, ctx.memberEmails, payload);
+  const docPath = financePath(familyId, 'transactions', id);
+  const fields = buildTransactionDocFields(familyId, payload);
   try {
-    await setDoc(doc(db, 'users', wsId, 'transactions', id), {
+    await setDoc(financeDocRef(familyId, 'transactions', id), {
       ...fields,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -1256,12 +1519,13 @@ export async function updateSqliteTransaction(
   payload: Record<string, unknown>
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const cleanId = sanitizeDocId(id, 'tx');
-  const docPath = `users/${wsId}/transactions/${cleanId}`;
-  const ref = doc(db, 'users', wsId, 'transactions', cleanId);
-  const fields = buildTransactionDocFields(wsId, ctx.memberEmails, payload);
-  const { ownerId: _ignoredOwner, allowedEmails: _ignoredEmails, ...updatable } = fields;
+  const docPath = financePath(familyId, 'transactions', cleanId);
+  const ref = financeDocRef(familyId, 'transactions', cleanId);
+  const fields = buildTransactionDocFields(familyId, payload);
+  const { familyId: _ignoredFamily, ...updatable } = fields;
   try {
     await updateDoc(ref, {
       ...updatable,
@@ -1279,10 +1543,11 @@ export async function toggleSqliteTransactionStatus(
   payload: { status: string; data?: string; obs?: string; actor?: string }
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const cleanId = sanitizeDocId(id, 'tx');
-  const docPath = `users/${wsId}/transactions/${cleanId}`;
-  const ref = doc(db, 'users', wsId, 'transactions', cleanId);
+  const docPath = financePath(familyId, 'transactions', cleanId);
+  const ref = financeDocRef(familyId, 'transactions', cleanId);
   const statusEnum = normStatusEnum(payload.status);
   const statusLabel =
     clampStr(payload.status, 32) ||
@@ -1321,25 +1586,20 @@ export async function splitSqliteTransaction(
   payload: { parts: Array<Record<string, unknown>>; actor?: string }
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const parts = payload.parts || [];
   if (parts.length < 2) {
     throw new Error('É necessário informar ao menos 2 partes para desmembrar.');
   }
   const cleanId = sanitizeDocId(id, 'tx');
-  const firstPath = `users/${wsId}/transactions/${cleanId}`;
-  const firstFields = buildTransactionDocFields(
-    wsId,
-    ctx.memberEmails,
-    parts[0],
-    payload.actor
-  );
-  const { ownerId: _ignoredOwner, allowedEmails: _ignoredEmails, ...firstUpdatable } =
-    firstFields;
+  const firstPath = financePath(familyId, 'transactions', cleanId);
+  const firstFields = buildTransactionDocFields(familyId, parts[0], payload.actor);
+  const { familyId: _ignoredFamily, ...firstUpdatable } = firstFields;
 
   const ops: Array<(batch: WriteBatch) => void> = [
     (batch) => {
-      batch.update(doc(db, 'users', wsId, 'transactions', cleanId), {
+      batch.update(financeDocRef(familyId, 'transactions', cleanId), {
         ...firstUpdatable,
         updatedAt: serverTimestamp(),
       });
@@ -1348,14 +1608,9 @@ export async function splitSqliteTransaction(
 
   for (let i = 1; i < parts.length; i++) {
     const newId = sanitizeDocId('', `tx_split_${i}`);
-    const partFields = buildTransactionDocFields(
-      wsId,
-      ctx.memberEmails,
-      parts[i],
-      payload.actor
-    );
+    const partFields = buildTransactionDocFields(familyId, parts[i], payload.actor);
     ops.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'transactions', newId), {
+      batch.set(financeDocRef(familyId, 'transactions', newId), {
         ...partFields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1372,11 +1627,12 @@ export async function deleteSqliteTransaction(
   id: string
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const cleanId = sanitizeDocId(id, 'tx');
-  const docPath = `users/${wsId}/transactions/${cleanId}`;
+  const docPath = financePath(familyId, 'transactions', cleanId);
   try {
-    await deleteDoc(doc(db, 'users', wsId, 'transactions', cleanId));
+    await deleteDoc(financeDocRef(familyId, 'transactions', cleanId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, docPath);
   }
@@ -1397,7 +1653,8 @@ export async function bulkSqliteTransactions(
   skippedDuplicates: number;
 }> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
 
   const creates = payload.creates || [];
   const updates = payload.updates || [];
@@ -1415,7 +1672,7 @@ export async function bulkSqliteTransactions(
   const consumedIds = new Set<string>();
 
   for (const item of creates) {
-    const fields = buildTransactionDocFields(wsId, ctx.memberEmails, item, payload.actor);
+    const fields = buildTransactionDocFields(familyId, item, payload.actor);
     if (payload.deduplicate) {
       const dup = findDuplicateTransaction(
         {
@@ -1437,7 +1694,7 @@ export async function bulkSqliteTransactions(
     }
     const newId = sanitizeDocId(item.id, 'tx');
     ops.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'transactions', newId), {
+      batch.set(financeDocRef(familyId, 'transactions', newId), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1460,7 +1717,7 @@ export async function bulkSqliteTransactions(
             ? 'Pendente'
             : 'Projetado');
       ops.push((batch) => {
-        batch.update(doc(db, 'users', wsId, 'transactions', targetId), {
+        batch.update(financeDocRef(familyId, 'transactions', targetId), {
           status: statusLabel,
           statusEnum,
           atualizadoPor: clampStr(payload.actor || currentActorLabel(), 120),
@@ -1468,10 +1725,10 @@ export async function bulkSqliteTransactions(
         });
       });
     } else {
-      const fields = buildTransactionDocFields(wsId, ctx.memberEmails, upd, payload.actor);
-      const { ownerId: _ignoredOwner, allowedEmails: _ignoredEmails, ...updatable } = fields;
+      const fields = buildTransactionDocFields(familyId, upd, payload.actor);
+      const { familyId: _ignoredFamily, ...updatable } = fields;
       ops.push((batch) => {
-        batch.update(doc(db, 'users', wsId, 'transactions', targetId), {
+        batch.update(financeDocRef(familyId, 'transactions', targetId), {
           ...updatable,
           updatedAt: serverTimestamp(),
         });
@@ -1481,7 +1738,7 @@ export async function bulkSqliteTransactions(
   }
 
   if (ops.length > 0) {
-    await commitBatchedOps(ops, `users/${wsId}/transactions`);
+    await commitBatchedOps(ops, financePath(familyId, 'transactions'));
     await touchLastUpdated(ctx);
   }
 
@@ -1493,17 +1750,18 @@ export async function saveSqliteAccount(
   payload: Record<string, unknown>
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const existingId = payload.id ? sanitizeDocId(payload.id, 'acc') : null;
   const id = existingId || sanitizeDocId('', 'acc');
-  const docPath = `users/${wsId}/accounts/${id}`;
-  const ref = doc(db, 'users', wsId, 'accounts', id);
-  const fields = buildAccountDocFields(wsId, ctx.memberEmails, payload);
+  const docPath = financePath(familyId, 'accounts', id);
+  const ref = financeDocRef(familyId, 'accounts', id);
+  const fields = buildAccountDocFields(familyId, payload);
 
   try {
     const snap = existingId ? await getDoc(ref) : null;
     if (snap && snap.exists()) {
-      const { ownerId: _ignoredOwner, allowedEmails: _ignoredEmails, ...updatable } = fields;
+      const { familyId: _ignoredFamily, ...updatable } = fields;
       await updateDoc(ref, {
         ...updatable,
         updatedAt: serverTimestamp(),
@@ -1526,11 +1784,12 @@ export async function deleteSqliteAccount(
   id: string
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const cleanId = sanitizeDocId(id, 'acc');
-  const docPath = `users/${wsId}/accounts/${cleanId}`;
+  const docPath = financePath(familyId, 'accounts', cleanId);
   try {
-    await deleteDoc(doc(db, 'users', wsId, 'accounts', cleanId));
+    await deleteDoc(financeDocRef(familyId, 'accounts', cleanId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, docPath);
   }
@@ -1542,17 +1801,18 @@ export async function saveSqliteRecurring(
   payload: Record<string, unknown>
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const existingId = payload.id ? sanitizeDocId(payload.id, 'rec') : null;
   const id = existingId || sanitizeDocId('', 'rec');
-  const docPath = `users/${wsId}/recurrings/${id}`;
-  const ref = doc(db, 'users', wsId, 'recurrings', id);
-  const fields = buildRecurringDocFields(wsId, ctx.memberEmails, payload);
+  const docPath = financePath(familyId, 'recurrings', id);
+  const ref = financeDocRef(familyId, 'recurrings', id);
+  const fields = buildRecurringDocFields(familyId, payload);
 
   try {
     const snap = existingId ? await getDoc(ref) : null;
     if (snap && snap.exists()) {
-      const { ownerId: _ignoredOwner, allowedEmails: _ignoredEmails, ...updatable } = fields;
+      const { familyId: _ignoredFamily, ...updatable } = fields;
       await updateDoc(ref, {
         ...updatable,
         updatedAt: serverTimestamp(),
@@ -1576,24 +1836,19 @@ export async function splitSqliteRecurring(
   payload: { parts: Array<Record<string, unknown>>; actor?: string }
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const parts = payload.parts || [];
   if (parts.length < 2) {
     throw new Error('É necessário informar ao menos 2 partes para desmembrar.');
   }
   const cleanId = sanitizeDocId(id, 'rec');
-  const firstFields = buildRecurringDocFields(
-    wsId,
-    ctx.memberEmails,
-    parts[0],
-    payload.actor
-  );
-  const { ownerId: _ignoredOwner, allowedEmails: _ignoredEmails, ...firstUpdatable } =
-    firstFields;
+  const firstFields = buildRecurringDocFields(familyId, parts[0], payload.actor);
+  const { familyId: _ignoredFamily, ...firstUpdatable } = firstFields;
 
   const ops: Array<(batch: WriteBatch) => void> = [
     (batch) => {
-      batch.update(doc(db, 'users', wsId, 'recurrings', cleanId), {
+      batch.update(financeDocRef(familyId, 'recurrings', cleanId), {
         ...firstUpdatable,
         updatedAt: serverTimestamp(),
       });
@@ -1602,14 +1857,9 @@ export async function splitSqliteRecurring(
 
   for (let i = 1; i < parts.length; i++) {
     const newId = sanitizeDocId('', `rec_split_${i}`);
-    const partFields = buildRecurringDocFields(
-      wsId,
-      ctx.memberEmails,
-      parts[i],
-      payload.actor
-    );
+    const partFields = buildRecurringDocFields(familyId, parts[i], payload.actor);
     ops.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'recurrings', newId), {
+      batch.set(financeDocRef(familyId, 'recurrings', newId), {
         ...partFields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1617,7 +1867,7 @@ export async function splitSqliteRecurring(
     });
   }
 
-  await commitBatchedOps(ops, `users/${wsId}/recurrings/${cleanId}`);
+  await commitBatchedOps(ops, financePath(familyId, 'recurrings', cleanId));
   await touchLastUpdated(ctx);
 }
 
@@ -1626,11 +1876,12 @@ export async function deleteSqliteRecurring(
   id: string
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const cleanId = sanitizeDocId(id, 'rec');
-  const docPath = `users/${wsId}/recurrings/${cleanId}`;
+  const docPath = financePath(familyId, 'recurrings', cleanId);
   try {
-    await deleteDoc(doc(db, 'users', wsId, 'recurrings', cleanId));
+    await deleteDoc(financeDocRef(familyId, 'recurrings', cleanId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, docPath);
   }
@@ -1642,17 +1893,18 @@ export async function saveSqliteInstallment(
   payload: Record<string, unknown>
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const existingId = payload.id ? sanitizeDocId(payload.id, 'inst') : null;
   const id = existingId || sanitizeDocId('', 'inst');
-  const docPath = `users/${wsId}/installments/${id}`;
-  const ref = doc(db, 'users', wsId, 'installments', id);
-  const fields = buildInstallmentDocFields(wsId, ctx.memberEmails, payload);
+  const docPath = financePath(familyId, 'installments', id);
+  const ref = financeDocRef(familyId, 'installments', id);
+  const fields = buildInstallmentDocFields(familyId, payload);
 
   try {
     const snap = existingId ? await getDoc(ref) : null;
     if (snap && snap.exists()) {
-      const { ownerId: _ignoredOwner, allowedEmails: _ignoredEmails, ...updatable } = fields;
+      const { familyId: _ignoredFamily, ...updatable } = fields;
       await updateDoc(ref, {
         ...updatable,
         updatedAt: serverTimestamp(),
@@ -1675,11 +1927,12 @@ export async function deleteSqliteInstallment(
   id: string
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const cleanId = sanitizeDocId(id, 'inst');
-  const docPath = `users/${wsId}/installments/${cleanId}`;
+  const docPath = financePath(familyId, 'installments', cleanId);
   try {
-    await deleteDoc(doc(db, 'users', wsId, 'installments', cleanId));
+    await deleteDoc(financeDocRef(familyId, 'installments', cleanId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, docPath);
   }
@@ -1691,10 +1944,11 @@ export async function toggleSqliteAuditNote(
   id: string
 ): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const cleanId = sanitizeDocId(id, 'aud');
-  const docPath = `users/${wsId}/auditNotes/${cleanId}`;
-  const ref = doc(db, 'users', wsId, 'auditNotes', cleanId);
+  const docPath = financePath(familyId, 'auditNotes', cleanId);
+  const ref = financeDocRef(familyId, 'auditNotes', cleanId);
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) return;
@@ -1716,7 +1970,7 @@ export async function downloadSqliteBackup(
 ): Promise<Record<string, unknown>> {
   const snapshot = await fetchSqliteState();
   return {
-    backupVersion: 'firestore-v2',
+    backupVersion: 'firestore-v3-families',
     exportedAt: new Date().toISOString(),
     ...snapshot,
   };
@@ -1724,7 +1978,8 @@ export async function downloadSqliteBackup(
 
 export async function clearAllUserData(): Promise<void> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
   const subcollections = [
     'accounts',
     'transactions',
@@ -1734,58 +1989,81 @@ export async function clearAllUserData(): Promise<void> {
   ];
   const ops: Array<(batch: WriteBatch) => void> = [];
   for (const sub of subcollections) {
-    const docs = await listUserCollection(ctx, sub);
+    const docs = await listFamilyFinanceCollection(ctx, sub);
     for (const d of docs) {
       ops.push((batch) => {
-        batch.delete(doc(db, 'users', wsId, sub, d.id));
+        batch.delete(financeDocRef(familyId, sub, d.id));
       });
     }
   }
   if (ops.length > 0) {
-    await commitBatchedOps(ops, `users/${wsId}`);
+    await commitBatchedOps(ops, `families/${familyId}/finance/${FINANCE_LEDGER_ID}`);
   }
   await touchLastUpdated(ctx);
 }
 
-async function propagateMemberEmailsToSubcollections(
-  ctx: ActiveWorkspaceContext,
-  nextMemberEmails: string[]
-): Promise<void> {
-  if (!ctx.isOwner) return;
-  const wsId = ctx.workspaceId;
-  const subcollections = [
-    'meta',
-    'accounts',
-    'transactions',
-    'recurrings',
-    'installments',
-    'categories',
-    'auditNotes',
-  ];
-  const ops: Array<(batch: WriteBatch) => void> = [];
-  for (const sub of subcollections) {
-    const docs = await listUserCollection(ctx, sub);
-    for (const d of docs) {
-      ops.push((batch) => {
-        batch.update(doc(db, 'users', wsId, sub, d.id), {
-          allowedEmails: nextMemberEmails,
-          updatedAt: serverTimestamp(),
-        });
-      });
-    }
+export async function updateFamilyMemberRole(
+  memberUid: string,
+  nextRole: FamilyRole
+): Promise<WorkspaceProfile> {
+  const ctx = await resolveWorkspaceContext(true);
+  if (ctx.role !== 'admin') {
+    throw new Error('Apenas administradores desta família podem alterar papéis.');
   }
-  if (ops.length > 0) {
-    await commitBatchedOps(ops, `users/${wsId}`);
+  const cleanMemberUid = sanitizeDocId(memberUid, 'mem');
+  if (cleanMemberUid === ctx.ownerId) {
+    throw new Error('O papel do responsável pela família não pode ser alterado.');
   }
+  if (nextRole === 'admin' && !ctx.isOwner) {
+    throw new Error('Apenas o responsável pela família pode promover um membro a administrador.');
+  }
+  const path = `families/${ctx.familyId}/members/${cleanMemberUid}`;
+  try {
+    await updateDoc(memberDocRef(ctx.familyId, cleanMemberUid), {
+      role: nextRole,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+  return fetchWorkspaceProfile(true);
+}
+
+export async function removeFamilyMember(
+  memberUid: string
+): Promise<WorkspaceProfile> {
+  const ctx = await resolveWorkspaceContext(true);
+  if (ctx.role !== 'admin') {
+    throw new Error('Apenas administradores desta família podem remover membros.');
+  }
+  const cleanMemberUid = sanitizeDocId(memberUid, 'mem');
+  if (cleanMemberUid === ctx.ownerId) {
+    throw new Error('O responsável pela família não pode ser removido.');
+  }
+  const path = `families/${ctx.familyId}/members/${cleanMemberUid}`;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(memberDocRef(ctx.familyId, cleanMemberUid));
+    batch.update(familyDocRef(ctx.familyId), {
+      memberCount: increment(-1),
+      lastRemovedMemberUid: cleanMemberUid,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+  return fetchWorkspaceProfile(true);
 }
 
 export async function syncWorkspaceFamilyMembers(
-  members: Array<{ name: string; email: string }>
+  members: Array<{ name: string; email: string; role?: FamilyRole }>
 ): Promise<WorkspaceProfile> {
   const ctx = await resolveWorkspaceContext(true);
-  if (!ctx.isOwner) {
-    throw new Error('Apenas o criador deste Lobby Familiar pode alterar acessos.');
+  if (ctx.role !== 'admin') {
+    throw new Error('Apenas administradores deste Lobby Familiar podem alterar acessos.');
   }
+  const familyId = ctx.familyId;
   const ownerId = ctx.ownerId;
   const ownerEmail = ctx.callerEmail;
   const ownerName = clampStr(
@@ -1793,7 +2071,7 @@ export async function syncWorkspaceFamilyMembers(
     100
   );
 
-  const sanitizedMembers: Array<{ name: string; email: string }> = [];
+  const sanitizedMembers: Array<{ name: string; email: string; role: FamilyRole }> = [];
   const seen = new Set<string>(ownerEmail ? [ownerEmail] : []);
   for (const m of members) {
     const email = String(m.email || '').trim().toLowerCase();
@@ -1803,71 +2081,112 @@ export async function syncWorkspaceFamilyMembers(
     }
     if (seen.has(email)) continue;
     seen.add(email);
-    sanitizedMembers.push({ name, email });
-  }
-  if (1 + sanitizedMembers.length > MAX_FAMILY_SIZE) {
-    throw new Error(`Cada família pode ter até ${MAX_FAMILY_SIZE} pessoas, incluindo você.`);
+    const requestedRole = normalizeFamilyRole(m.role, 'editor');
+    const role: FamilyRole =
+      requestedRole === 'admin' && !ctx.isOwner ? 'editor' : requestedRole;
+    sanitizedMembers.push({ name, email, role });
   }
 
-  const nextMemberEmails = normalizeEmailList([
-    ...(ownerEmail ? [ownerEmail] : []),
-    ...sanitizedMembers.map((m) => m.email),
+  const maxAllowed = ctx.maxMembers;
+  if (1 + sanitizedMembers.length > maxAllowed) {
+    throw new Error(`Seu plano atual permite até ${maxAllowed} pessoas por família, incluindo o responsável.`);
+  }
+
+  const [existingActiveMembers, existingInvites] = await Promise.all([
+    listFamilyMembersForAdmin(familyId),
+    listFamilyInvitesForAdmin(familyId),
   ]);
 
-  // 1. Update workspace root memberEmails FIRST so subcollection rules match
-  await updateDoc(doc(db, 'users', ownerId), {
-    memberEmails: nextMemberEmails,
-    updatedAt: serverTimestamp(),
-  });
+  const desiredEmails = new Set(sanitizedMembers.map((m) => m.email));
+  const activeByEmail = new Map(existingActiveMembers.map((m) => [m.email, m]));
+  const inviteById = new Map(existingInvites.map((inv) => [inv.id, inv]));
 
-  // 2. Sync owned familyInvites (diff delete / update / create to preserve createdAt immutability)
-  const existingInvites = await listOwnedFamilyInvites(ownerId);
-  const existingById = new Map(existingInvites.map((inv) => [inv.id, inv]));
+  // 1. Remove active non-owner members that are no longer in the desired list (instant revocation!)
+  for (const activeMember of existingActiveMembers) {
+    if (activeMember.uid === ownerId) continue;
+    if (!desiredEmails.has(activeMember.email)) {
+      if (!ctx.isOwner && activeMember.role === 'admin') continue;
+      const targetUid = activeMember.uid || activeMember.id;
+      const batch = writeBatch(db);
+      batch.delete(memberDocRef(familyId, targetUid));
+      batch.update(familyDocRef(familyId), {
+        memberCount: increment(-1),
+        lastRemovedMemberUid: targetUid,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    }
+  }
+
+  // 2. Sync roles of remaining active members and pending invites
+  const ops: Array<(batch: WriteBatch) => void> = [];
   const nextInviteIds = new Set<string>();
-  const inviteOps: Array<(batch: WriteBatch) => void> = [];
+  const expiresAt = buildInviteExpirationTimestamp();
 
-  for (const m of sanitizedMembers) {
-    const inviteId = sanitizeDocId(`${ownerId}_${m.email}`, 'inv');
+  for (const desired of sanitizedMembers) {
+    const active = activeByEmail.get(desired.email);
+    if (active && active.uid && active.uid !== ownerId) {
+      if (active.role !== desired.role || active.name !== desired.name) {
+        if (ctx.isOwner || (active.role !== 'admin' && desired.role !== 'admin')) {
+          ops.push((batch) => {
+            batch.update(memberDocRef(familyId, active.uid!), {
+              role: desired.role,
+              name: desired.name,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+      continue;
+    }
+
+    const inviteId = sanitizeDocId(`${familyId}_${desired.email}`, 'inv');
     nextInviteIds.add(inviteId);
-    if (existingById.has(inviteId)) {
-      inviteOps.push((batch) => {
-        batch.update(doc(db, 'familyInvites', inviteId), {
+    const existingInvite = inviteById.get(inviteId);
+    if (existingInvite && existingInvite.acceptedAt == null) {
+      ops.push((batch) => {
+        batch.update(inviteDocRef(familyId, inviteId), {
           ownerName,
           familyName: ctx.familyName || 'Lobby Familiar',
-          memberName: m.name,
-          email: m.email,
-          role: 'member',
+          memberName: desired.name,
+          email: desired.email,
+          role: desired.role,
+          expiresAt,
           updatedAt: serverTimestamp(),
         });
       });
-    } else {
-      inviteOps.push((batch) => {
-        batch.set(doc(db, 'familyInvites', inviteId), {
+    } else if (!existingInvite) {
+      ops.push((batch) => {
+        batch.set(inviteDocRef(familyId, inviteId), {
+          familyId,
           ownerId,
           ownerName,
           familyName: ctx.familyName || 'Lobby Familiar',
-          memberName: m.name,
-          email: m.email,
-          role: 'member',
+          memberName: desired.name,
+          email: desired.email,
+          role: desired.role,
+          invitedBy: ctx.callerUid,
+          expiresAt,
+          acceptedAt: null,
+          acceptedBy: null,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       });
     }
   }
+
   for (const inv of existingInvites) {
-    if (!nextInviteIds.has(inv.id)) {
-      inviteOps.push((batch) => {
-        batch.delete(doc(db, 'familyInvites', inv.id));
+    if (inv.acceptedAt == null && !nextInviteIds.has(inv.id)) {
+      ops.push((batch) => {
+        batch.delete(inviteDocRef(familyId, inv.id));
       });
     }
   }
-  if (inviteOps.length > 0) {
-    await commitBatchedOps(inviteOps, 'familyInvites');
-  }
 
-  // 3. Propagate allowedEmails to existing subcollection docs
-  await propagateMemberEmailsToSubcollections(ctx, nextMemberEmails);
+  if (ops.length > 0) {
+    await commitBatchedOps(ops, `families/${familyId}/invites`);
+  }
 
   return fetchWorkspaceProfile(true);
 }
@@ -1882,8 +2201,17 @@ export async function completeOnboardingSetup(
     100
   );
 
-  // Ensure owner's own workspace exists first
-  await resolveWorkspaceContext(true);
+  // Ensure owner's own family exists first (atomic bootstrap)
+  const existingSnap = await getDoc(familyDocRef(callerUid));
+  if (!existingSnap.exists()) {
+    await bootstrapOwnFamilyAtomically(callerUid, callerEmail);
+  }
+  const currentFamSnap = await getDoc(familyDocRef(callerUid));
+  const currentFamData = currentFamSnap.exists()
+    ? (currentFamSnap.data() as Record<string, unknown>)
+    : {};
+  const plan = normalizeFamilyPlan(currentFamData.plan);
+  const maxMembers = resolveMaxMembers(plan, currentFamData.maxMembers);
 
   const familyName = clampNonEmpty(payload.familyName, 100, 'Lobby Familiar');
   const profileType = normalizeProfileType(payload.profileType);
@@ -1901,53 +2229,41 @@ export async function completeOnboardingSetup(
       name: clampNonEmpty(m.name, 100, email.split('@')[0] || 'Familiar'),
       email,
     });
-    if (sanitizedMembers.length >= 9) break;
+    if (1 + sanitizedMembers.length >= maxMembers) break;
   }
 
-  const memberEmails = normalizeEmailList([
-    ...(callerEmail ? [callerEmail] : []),
-    ...sanitizedMembers.map((m) => m.email),
-  ]);
+  // 1. Update families/{callerUid} metadata
+  await updateDoc(familyDocRef(callerUid), {
+    familyName,
+    profileType,
+    onboardingCompleted: true,
+    updatedAt: serverTimestamp(),
+  });
 
-  // 1. Create or update users/{callerUid} FIRST so all subsequent creates satisfy matchesWorkspaceMembers
-  const wsRef = doc(db, 'users', callerUid);
-  const ownWsSnap = await getDoc(wsRef);
-  if (ownWsSnap.exists()) {
-    await updateDoc(wsRef, {
-      familyName,
-      profileType,
-      onboardingCompleted: true,
-      memberEmails,
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    await setDoc(wsRef, {
-      ownerId: callerUid,
-      familyName,
-      profileType,
-      onboardingCompleted: true,
-      memberEmails,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  // Update cache immediately to the owner's workspace
   const freshCtx: ActiveWorkspaceContext = {
     callerUid,
     callerEmail,
     workspaceId: callerUid,
+    familyId: callerUid,
     ownerId: callerUid,
     isOwner: true,
+    role: 'admin',
+    plan,
+    status: normalizeFamilyStatus(currentFamData.status),
+    maxMembers,
+    memberCount: safeInt(currentFamData.memberCount, 1, 1),
     familyName,
     profileType,
     onboardingCompleted: true,
-    memberEmails,
+    memberEmails: normalizeEmailList([
+      ...(callerEmail ? [callerEmail] : []),
+      ...sanitizedMembers.map((m) => m.email),
+    ]),
     familyMembers: [],
   };
   activeWorkspaceCache = freshCtx;
 
-  // 2. Clear any pre-existing data in owner's workspace so setup starts 100% clean
+  // 2. Clear any pre-existing finance data and invites in owner's family so setup starts clean
   const subsToClear = [
     'meta',
     'accounts',
@@ -1959,32 +2275,30 @@ export async function completeOnboardingSetup(
   ];
   const clearOps: Array<(batch: WriteBatch) => void> = [];
   for (const sub of subsToClear) {
-    const docs = await listUserCollection(freshCtx, sub);
+    const docs = await listFamilyFinanceCollection(freshCtx, sub);
     for (const d of docs) {
       clearOps.push((batch) => {
-        batch.delete(doc(db, 'users', callerUid, sub, d.id));
+        batch.delete(financeDocRef(callerUid, sub, d.id));
       });
     }
   }
-  const existingInvites = await listOwnedFamilyInvites(callerUid);
+  const existingInvites = await listFamilyInvitesForAdmin(callerUid);
   for (const inv of existingInvites) {
     clearOps.push((batch) => {
-      batch.delete(doc(db, 'familyInvites', inv.id));
+      batch.delete(inviteDocRef(callerUid, inv.id));
     });
   }
   if (clearOps.length > 0) {
-    await commitBatchedOps(clearOps, `users/${callerUid}`);
+    await commitBatchedOps(clearOps, `families/${callerUid}`);
   }
 
   // 3. Populate fresh system from scratch in batched writes
   const writeOps: Array<(batch: WriteBatch) => void> = [];
 
-  // Default chart of accounts (Plano de Contas)
   for (const cat of DEFAULT_CATEGORIES) {
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', callerUid, 'categories', cat.id), {
-        ownerId: callerUid,
-        allowedEmails: memberEmails,
+      batch.set(financeDocRef(callerUid, 'categories', cat.id), {
+        familyId: callerUid,
         cod: cat.cod,
         conta: cat.conta,
         tipo: cat.tipo,
@@ -1996,20 +2310,18 @@ export async function completeOnboardingSetup(
     });
   }
 
-  // Metadata entries
   const nowIso = new Date().toISOString();
   const metaEntries: Array<[string, string]> = [
     ['initialized', 'true'],
-    ['schema_version', 'firestore-v2'],
+    ['schema_version', 'firestore-v3-families'],
     ['family_name', familyName],
     ['profile_type', profileType],
     ['last_updated_at', nowIso],
   ];
   for (const [k, v] of metaEntries) {
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', callerUid, 'meta', k), {
-        ownerId: callerUid,
-        allowedEmails: memberEmails,
+      batch.set(financeDocRef(callerUid, 'meta', k), {
+        familyId: callerUid,
         key: k,
         value: clampStr(v, 240),
         createdAt: serverTimestamp(),
@@ -2018,28 +2330,33 @@ export async function completeOnboardingSetup(
     });
   }
 
-  // Family invites
+  // Expiring family invites (default role: editor)
+  const expiresAt = buildInviteExpirationTimestamp();
   for (const m of sanitizedMembers) {
     const inviteId = sanitizeDocId(`${callerUid}_${m.email}`, 'inv');
     writeOps.push((batch) => {
-      batch.set(doc(db, 'familyInvites', inviteId), {
+      batch.set(inviteDocRef(callerUid, inviteId), {
+        familyId: callerUid,
         ownerId: callerUid,
         ownerName,
         familyName,
         memberName: m.name,
         email: m.email,
-        role: 'member',
+        role: 'editor',
+        invitedBy: callerUid,
+        expiresAt,
+        acceptedAt: null,
+        acceptedBy: null,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     });
   }
 
-  // Accounts
   for (let i = 0; i < (payload.accounts || []).length; i++) {
     const acc = payload.accounts[i];
     const id = sanitizeDocId('', `acc_init_${i + 1}`);
-    const fields = buildAccountDocFields(callerUid, memberEmails, {
+    const fields = buildAccountDocFields(callerUid, {
       label: acc.label,
       institution: acc.institution || acc.label,
       entity: acc.entity,
@@ -2049,7 +2366,7 @@ export async function completeOnboardingSetup(
       detail: acc.detail || 'Configurada no início assistido',
     });
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', callerUid, 'accounts', id), {
+      batch.set(financeDocRef(callerUid, 'accounts', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2057,11 +2374,10 @@ export async function completeOnboardingSetup(
     });
   }
 
-  // Transactions (deduplicated within incoming batch)
   const seenTxKeys = new Set<string>();
   for (let i = 0; i < (payload.transactions || []).length; i++) {
     const tx = payload.transactions[i];
-    const fields = buildTransactionDocFields(callerUid, memberEmails, {
+    const fields = buildTransactionDocFields(callerUid, {
       data: tx.data,
       comp: tx.comp,
       desc: tx.desc,
@@ -2080,7 +2396,7 @@ export async function completeOnboardingSetup(
 
     const id = sanitizeDocId('', `tx_init_${i + 1}`);
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', callerUid, 'transactions', id), {
+      batch.set(financeDocRef(callerUid, 'transactions', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2088,11 +2404,10 @@ export async function completeOnboardingSetup(
     });
   }
 
-  // Approved Recurring Commitments
   for (let i = 0; i < (payload.recurrings || []).length; i++) {
     const rec = payload.recurrings[i];
     const id = sanitizeDocId('', `rec_init_${i + 1}`);
-    const fields = buildRecurringDocFields(callerUid, memberEmails, {
+    const fields = buildRecurringDocFields(callerUid, {
       desc: rec.desc,
       tipo: rec.tipo,
       cat: rec.cat,
@@ -2104,7 +2419,7 @@ export async function completeOnboardingSetup(
       obs: rec.obs || 'Detectada no padrão dos extratos',
     });
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', callerUid, 'recurrings', id), {
+      batch.set(financeDocRef(callerUid, 'recurrings', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2112,11 +2427,10 @@ export async function completeOnboardingSetup(
     });
   }
 
-  // Detected Installments
   for (let i = 0; i < (payload.installments || []).length; i++) {
     const inst = payload.installments[i];
     const id = sanitizeDocId('', `inst_init_${i + 1}`);
-    const fields = buildInstallmentDocFields(callerUid, memberEmails, {
+    const fields = buildInstallmentDocFields(callerUid, {
       cartao: inst.cartao,
       desc: inst.desc,
       atual: inst.atual,
@@ -2125,7 +2439,7 @@ export async function completeOnboardingSetup(
       fim: inst.fim || '',
     });
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', callerUid, 'installments', id), {
+      batch.set(financeDocRef(callerUid, 'installments', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2134,7 +2448,7 @@ export async function completeOnboardingSetup(
   }
 
   if (writeOps.length > 0) {
-    await commitBatchedOps(writeOps, `users/${callerUid}`);
+    await commitBatchedOps(writeOps, `families/${callerUid}`);
   }
 
   return fetchWorkspaceProfile(true);
@@ -2146,48 +2460,53 @@ export async function resetWorkspaceForFreshStart(): Promise<WorkspaceProfile> {
   const callerEmail = ctx.callerEmail;
 
   if (!ctx.isOwner) {
-    // Invited member leaving shared workspace to restart fresh onboarding
+    // Non-owner member leaves the shared family atomically and resets their own family
+    const leaveBatch = writeBatch(db);
+    leaveBatch.delete(memberDocRef(ctx.familyId, callerUid));
+    leaveBatch.update(familyDocRef(ctx.familyId), {
+      memberCount: increment(-1),
+      lastRemovedMemberUid: callerUid,
+      updatedAt: serverTimestamp(),
+    });
+    await leaveBatch.commit();
+
     if (callerEmail) {
-      const inviteSnap = await getDocs(
-        query(collection(db, 'familyInvites'), where('email', '==', callerEmail))
-      );
-      const ops: Array<(batch: WriteBatch) => void> = [];
-      for (const invDoc of inviteSnap.docs) {
-        ops.push((batch) => {
-          batch.delete(doc(db, 'familyInvites', invDoc.id));
-        });
-      }
-      if (ops.length > 0) {
-        await commitBatchedOps(ops, 'familyInvites');
+      try {
+        const inviteSnap = await getDocs(
+          query(collectionGroup(db, 'invites'), where('email', '==', callerEmail))
+        );
+        const ops: Array<(batch: WriteBatch) => void> = [];
+        for (const invDoc of inviteSnap.docs) {
+          if (invDoc.data().acceptedAt == null) {
+            ops.push((batch) => {
+              batch.delete(invDoc.ref);
+            });
+          }
+        }
+        if (ops.length > 0) {
+          await commitBatchedOps(ops, 'invites');
+        }
+      } catch {
+        // Ignore if no pending invites exist
       }
     }
-    const ownRef = doc(db, 'users', callerUid);
-    const ownSnap = await getDoc(ownRef);
-    const defaultEmails = callerEmail ? [callerEmail] : [];
+
+    const ownSnap = await getDoc(familyDocRef(callerUid));
     if (ownSnap.exists()) {
-      await updateDoc(ownRef, {
+      await updateDoc(familyDocRef(callerUid), {
         familyName: '',
         profileType: 'PF',
         onboardingCompleted: false,
-        memberEmails: defaultEmails,
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(ownRef, {
-        ownerId: callerUid,
-        familyName: '',
-        profileType: 'PF',
-        onboardingCompleted: false,
-        memberEmails: defaultEmails,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await bootstrapOwnFamilyAtomically(callerUid, callerEmail);
     }
     resetWorkspaceSessionCache();
     return fetchWorkspaceProfile(true);
   }
 
-  // Owner full reset: wipe all subcollections + owned invites + reset onboarding flag
+  // Owner full reset: wipe finance subcollections + invites + remove non-owner members
   const subcollections = [
     'meta',
     'accounts',
@@ -2199,29 +2518,41 @@ export async function resetWorkspaceForFreshStart(): Promise<WorkspaceProfile> {
   ];
   const ops: Array<(batch: WriteBatch) => void> = [];
   for (const sub of subcollections) {
-    const docs = await listUserCollection(ctx, sub);
+    const docs = await listFamilyFinanceCollection(ctx, sub);
     for (const d of docs) {
       ops.push((batch) => {
-        batch.delete(doc(db, 'users', callerUid, sub, d.id));
+        batch.delete(financeDocRef(callerUid, sub, d.id));
       });
     }
   }
-  const ownedInvites = await listOwnedFamilyInvites(callerUid);
+  const ownedInvites = await listFamilyInvitesForAdmin(callerUid);
   for (const inv of ownedInvites) {
     ops.push((batch) => {
-      batch.delete(doc(db, 'familyInvites', inv.id));
+      batch.delete(inviteDocRef(callerUid, inv.id));
     });
   }
   if (ops.length > 0) {
-    await commitBatchedOps(ops, `users/${callerUid}`);
+    await commitBatchedOps(ops, `families/${callerUid}`);
   }
 
-  const defaultEmails = callerEmail ? [callerEmail] : [];
-  await updateDoc(doc(db, 'users', callerUid), {
+  const currentMembers = await listFamilyMembersForAdmin(callerUid);
+  for (const m of currentMembers) {
+    const uid = m.uid || m.id;
+    if (uid === callerUid) continue;
+    const batch = writeBatch(db);
+    batch.delete(memberDocRef(callerUid, uid));
+    batch.update(familyDocRef(callerUid), {
+      memberCount: increment(-1),
+      lastRemovedMemberUid: uid,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  }
+
+  await updateDoc(familyDocRef(callerUid), {
     familyName: '',
     profileType: 'PF',
     onboardingCompleted: false,
-    memberEmails: defaultEmails,
     updatedAt: serverTimestamp(),
   });
 
@@ -2240,7 +2571,8 @@ export async function restoreSqliteBackup(
   installmentsCount: number;
 }> {
   const ctx = await resolveWorkspaceContext();
-  const wsId = ctx.workspaceId;
+  assertCanWriteFinance(ctx);
+  const familyId = ctx.familyId;
 
   const accountsIn = Array.isArray(backupJson.accounts)
     ? (backupJson.accounts as Array<Record<string, unknown>>)
@@ -2261,7 +2593,6 @@ export async function restoreSqliteBackup(
     ? (backupJson.auditNotes as Array<Record<string, unknown>>)
     : [];
 
-  // Delete current user records before restoring
   const subcollectionsToClear = [
     'accounts',
     'transactions',
@@ -2272,24 +2603,24 @@ export async function restoreSqliteBackup(
   ];
   const deleteOps: Array<(batch: WriteBatch) => void> = [];
   for (const sub of subcollectionsToClear) {
-    const docs = await listUserCollection(ctx, sub);
+    const docs = await listFamilyFinanceCollection(ctx, sub);
     for (const d of docs) {
       deleteOps.push((batch) => {
-        batch.delete(doc(db, 'users', wsId, sub, d.id));
+        batch.delete(financeDocRef(familyId, sub, d.id));
       });
     }
   }
   if (deleteOps.length > 0) {
-    await commitBatchedOps(deleteOps, `users/${wsId}`);
+    await commitBatchedOps(deleteOps, `families/${familyId}/finance/${FINANCE_LEDGER_ID}`);
   }
 
   const writeOps: Array<(batch: WriteBatch) => void> = [];
 
   for (const a of accountsIn) {
     const id = sanitizeDocId(a.id, 'acc');
-    const fields = buildAccountDocFields(wsId, ctx.memberEmails, a);
+    const fields = buildAccountDocFields(familyId, a);
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'accounts', id), {
+      batch.set(financeDocRef(familyId, 'accounts', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2299,9 +2630,9 @@ export async function restoreSqliteBackup(
 
   for (const t of transactionsIn) {
     const id = sanitizeDocId(t.id, 'tx');
-    const fields = buildTransactionDocFields(wsId, ctx.memberEmails, t);
+    const fields = buildTransactionDocFields(familyId, t);
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'transactions', id), {
+      batch.set(financeDocRef(familyId, 'transactions', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2311,9 +2642,9 @@ export async function restoreSqliteBackup(
 
   for (const r of recurringsIn) {
     const id = sanitizeDocId(r.id, 'rec');
-    const fields = buildRecurringDocFields(wsId, ctx.memberEmails, r);
+    const fields = buildRecurringDocFields(familyId, r);
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'recurrings', id), {
+      batch.set(financeDocRef(familyId, 'recurrings', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2323,9 +2654,9 @@ export async function restoreSqliteBackup(
 
   for (const inst of installmentsIn) {
     const id = sanitizeDocId(inst.id, 'inst');
-    const fields = buildInstallmentDocFields(wsId, ctx.memberEmails, inst);
+    const fields = buildInstallmentDocFields(familyId, inst);
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'installments', id), {
+      batch.set(financeDocRef(familyId, 'installments', id), {
         ...fields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2336,9 +2667,8 @@ export async function restoreSqliteBackup(
   for (const cat of categoriesIn) {
     const id = sanitizeDocId(cat.id, 'cat');
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'categories', id), {
-        ownerId: wsId,
-        allowedEmails: ctx.memberEmails,
+      batch.set(financeDocRef(familyId, 'categories', id), {
+        familyId,
         cod: clampStr(cat.cod, 24),
         conta: clampNonEmpty(cat.conta, 100, 'Categoria'),
         tipo: clampStr(cat.tipo || 'Despesa', 24),
@@ -2353,9 +2683,8 @@ export async function restoreSqliteBackup(
   for (const aud of auditIn) {
     const id = sanitizeDocId(aud.id, 'aud');
     writeOps.push((batch) => {
-      batch.set(doc(db, 'users', wsId, 'auditNotes', id), {
-        ownerId: wsId,
-        allowedEmails: ctx.memberEmails,
+      batch.set(financeDocRef(familyId, 'auditNotes', id), {
+        familyId,
         risco: normalizeRisco(aud.risco),
         title: clampNonEmpty(aud.title, 160, 'Auditoria'),
         val: safeNonNegativeNumber(aud.val, 0),
@@ -2369,7 +2698,7 @@ export async function restoreSqliteBackup(
   }
 
   if (writeOps.length > 0) {
-    await commitBatchedOps(writeOps, `users/${wsId}`);
+    await commitBatchedOps(writeOps, `families/${familyId}/finance/${FINANCE_LEDGER_ID}`);
   }
   await touchLastUpdated(ctx);
 

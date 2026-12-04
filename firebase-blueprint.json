@@ -1,8 +1,8 @@
 {
   "entities": {
-    "UserWorkspace": {
-      "title": "UserWorkspace",
-      "description": "Root workspace document for a family's isolated financial system, including onboarding status and bounded member email allowlist.",
+    "Family": {
+      "title": "Family",
+      "description": "Root multi-tenant family workspace document with immutable ownerId, server-controlled plan/status/maxMembers, and memberCount.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -21,9 +21,23 @@
         "onboardingCompleted": {
           "type": "boolean"
         },
-        "memberEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase verified emails granted access to this family workspace."
+        "plan": {
+          "type": "string",
+          "enum": ["free", "pro", "enterprise"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"]
+        },
+        "maxMembers": {
+          "type": "integer"
+        },
+        "memberCount": {
+          "type": "integer"
+        },
+        "lastRemovedMemberUid": {
+          "type": "string",
+          "maxLength": 128
         },
         "createdAt": {
           "type": "string",
@@ -39,16 +53,78 @@
         "familyName",
         "profileType",
         "onboardingCompleted",
-        "memberEmails",
+        "plan",
+        "status",
+        "maxMembers",
+        "memberCount",
+        "lastRemovedMemberUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FamilyMember": {
+      "title": "FamilyMember",
+      "description": "Active member of a family with role-based access control (admin, editor, viewer).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "familyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "editor", "viewer"]
+        },
+        "inviteId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "familyId",
+        "email",
+        "name",
+        "role",
+        "inviteId",
         "createdAt",
         "updatedAt"
       ]
     },
     "FamilyInvite": {
       "title": "FamilyInvite",
-      "description": "Lookup record granting a verified family member email discovery access to a shared family workspace.",
+      "description": "Time-limited invitation for a verified email to join a family with a fixed role.",
       "type": "object",
       "properties": {
+        "familyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "ownerId": {
           "type": "string",
           "maxLength": 128,
@@ -64,6 +140,7 @@
         },
         "memberName": {
           "type": "string",
+          "minLength": 1,
           "maxLength": 100
         },
         "email": {
@@ -73,7 +150,24 @@
         },
         "role": {
           "type": "string",
-          "enum": ["member"]
+          "enum": ["admin", "editor", "viewer"]
+        },
+        "invitedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "acceptedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "acceptedBy": {
+          "type": "string",
+          "maxLength": 128
         },
         "createdAt": {
           "type": "string",
@@ -85,32 +179,49 @@
         }
       },
       "required": [
+        "familyId",
         "ownerId",
         "ownerName",
         "familyName",
         "memberName",
         "email",
         "role",
+        "invitedBy",
+        "expiresAt",
+        "acceptedAt",
+        "acceptedBy",
         "createdAt",
         "updatedAt"
       ]
     },
-    "MetaEntry": {
-      "title": "MetaEntry",
-      "description": "Metadata key-value entry for a family's financial database.",
+    "FamilyModule": {
+      "title": "FamilyModule",
+      "description": "Server-controlled feature module activation record per family.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["enabled", "updatedAt"]
+    },
+    "MetaEntry": {
+      "title": "MetaEntry",
+      "description": "Metadata key-value entry scoped to a family finance module.",
+      "type": "object",
+      "properties": {
+        "familyId": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "allowedEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
-        },
         "key": {
           "type": "string",
+          "minLength": 1,
           "maxLength": 80
         },
         "value": {
@@ -126,21 +237,17 @@
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "allowedEmails", "key", "value", "createdAt", "updatedAt"]
+      "required": ["familyId", "key", "value", "createdAt", "updatedAt"]
     },
     "Account": {
       "title": "Account",
-      "description": "Bank account, investment, reserve, or benefit balance belonging to a family workspace.",
+      "description": "Bank account, investment, reserve, or benefit balance belonging to a family.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "familyId": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "allowedEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
         },
         "label": {
           "type": "string",
@@ -197,8 +304,7 @@
         }
       },
       "required": [
-        "ownerId",
-        "allowedEmails",
+        "familyId",
         "label",
         "institution",
         "entity",
@@ -215,17 +321,13 @@
     },
     "Transaction": {
       "title": "Transaction",
-      "description": "Financial transaction (income, expense, or settlement) belonging to a family workspace.",
+      "description": "Financial transaction belonging to a family.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "familyId": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "allowedEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
         },
         "data": {
           "type": "string",
@@ -348,8 +450,7 @@
         }
       },
       "required": [
-        "ownerId",
-        "allowedEmails",
+        "familyId",
         "data",
         "cashDateIso",
         "comp",
@@ -384,17 +485,13 @@
     },
     "Recurring": {
       "title": "Recurring",
-      "description": "Recurring monthly expense or income commitment belonging to a family workspace.",
+      "description": "Recurring monthly expense or income commitment belonging to a family.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "familyId": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "allowedEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
         },
         "desc": {
           "type": "string",
@@ -450,8 +547,7 @@
         }
       },
       "required": [
-        "ownerId",
-        "allowedEmails",
+        "familyId",
         "desc",
         "tipo",
         "cat",
@@ -469,17 +565,13 @@
     },
     "Installment": {
       "title": "Installment",
-      "description": "Credit card installment plan belonging to a family workspace.",
+      "description": "Credit card installment plan belonging to a family.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "familyId": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "allowedEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
         },
         "cartao": {
           "type": "string",
@@ -524,8 +616,7 @@
         }
       },
       "required": [
-        "ownerId",
-        "allowedEmails",
+        "familyId",
         "cartao",
         "desc",
         "atual",
@@ -541,17 +632,13 @@
     },
     "Category": {
       "title": "Category",
-      "description": "Chart-of-accounts category belonging to a family workspace.",
+      "description": "Chart-of-accounts category belonging to a family.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "familyId": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "allowedEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
         },
         "cod": {
           "type": "string",
@@ -584,8 +671,7 @@
         }
       },
       "required": [
-        "ownerId",
-        "allowedEmails",
+        "familyId",
         "cod",
         "conta",
         "tipo",
@@ -597,17 +683,13 @@
     },
     "AuditNote": {
       "title": "AuditNote",
-      "description": "Financial audit or reconciliation checklist note belonging to a family workspace.",
+      "description": "Financial audit or reconciliation checklist note belonging to a family.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "familyId": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "allowedEmails": {
-          "type": "array",
-          "description": "Bounded list (max 10) of lowercase emails allowed to query this document."
         },
         "risco": {
           "type": "string",
@@ -642,8 +724,7 @@
         }
       },
       "required": [
-        "ownerId",
-        "allowedEmails",
+        "familyId",
         "risco",
         "title",
         "val",
@@ -656,41 +737,49 @@
     }
   },
   "firestore": {
-    "/users/{userId}": {
-      "schema": { "$ref": "#/entities/UserWorkspace" },
-      "description": "Family workspace root document with onboarding state and bounded family member email allowlist."
+    "/families/{familyId}": {
+      "schema": { "$ref": "#/entities/Family" },
+      "description": "Family workspace root document with immutable ownerId, server-controlled plan/status/maxMembers, and memberCount."
     },
-    "/familyInvites/{inviteId}": {
+    "/families/{familyId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/FamilyMember" },
+      "description": "Active family members with RBAC roles (admin, editor, viewer); deleting a member revokes all access immediately."
+    },
+    "/families/{familyId}/invites/{inviteId}": {
       "schema": { "$ref": "#/entities/FamilyInvite" },
-      "description": "Family access invitations allowing invited verified Google accounts to discover their shared family workspace."
+      "description": "Expiring family invitations accepted atomically by verified invitees."
     },
-    "/users/{userId}/meta/{metaId}": {
+    "/families/{familyId}/modules/{moduleId}": {
+      "schema": { "$ref": "#/entities/FamilyModule" },
+      "description": "Server-managed module enablement flags per family."
+    },
+    "/families/{familyId}/finance/{ledgerId}/meta/{metaId}": {
       "schema": { "$ref": "#/entities/MetaEntry" },
-      "description": "Database metadata entries scoped to the family workspace."
+      "description": "Database metadata entries scoped to the family finance module."
     },
-    "/users/{userId}/accounts/{accountId}": {
+    "/families/{familyId}/finance/{ledgerId}/accounts/{accountId}": {
       "schema": { "$ref": "#/entities/Account" },
-      "description": "Bank, investment, and benefit accounts scoped to the family workspace."
+      "description": "Bank, investment, and benefit accounts scoped to the family finance module."
     },
-    "/users/{userId}/transactions/{transactionId}": {
+    "/families/{familyId}/finance/{ledgerId}/transactions/{transactionId}": {
       "schema": { "$ref": "#/entities/Transaction" },
-      "description": "Financial transactions scoped to the family workspace."
+      "description": "Financial transactions scoped to the family finance module."
     },
-    "/users/{userId}/recurrings/{recurringId}": {
+    "/families/{familyId}/finance/{ledgerId}/recurrings/{recurringId}": {
       "schema": { "$ref": "#/entities/Recurring" },
-      "description": "Recurring commitments scoped to the family workspace."
+      "description": "Recurring commitments scoped to the family finance module."
     },
-    "/users/{userId}/installments/{installmentId}": {
+    "/families/{familyId}/finance/{ledgerId}/installments/{installmentId}": {
       "schema": { "$ref": "#/entities/Installment" },
-      "description": "Installment schedules scoped to the family workspace."
+      "description": "Installment schedules scoped to the family finance module."
     },
-    "/users/{userId}/categories/{categoryId}": {
+    "/families/{familyId}/finance/{ledgerId}/categories/{categoryId}": {
       "schema": { "$ref": "#/entities/Category" },
-      "description": "Chart of accounts categories scoped to the family workspace."
+      "description": "Chart of accounts categories scoped to the family finance module."
     },
-    "/users/{userId}/auditNotes/{auditNoteId}": {
+    "/families/{familyId}/finance/{ledgerId}/auditNotes/{auditNoteId}": {
       "schema": { "$ref": "#/entities/AuditNote" },
-      "description": "Audit notes scoped to the family workspace."
+      "description": "Audit notes scoped to the family finance module."
     }
   }
 }
