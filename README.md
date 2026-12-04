@@ -93,7 +93,7 @@ Outros scripts:
 ├── src/
 │   ├── App.tsx            # Aplicação principal e navegação entre abas
 │   ├── components/        # Modais, telas e abas (tabs/)
-│   ├── services/          # Autenticação Google e cliente SQLite
+│   ├── services/          # Autenticação Google e cliente Firestore (sqliteClient.ts)
 │   ├── lib/               # Inicialização do Firebase Admin
 │   ├── utils/             # Regras de negócio e formatação
 │   └── types/             # Tipos TypeScript do domínio financeiro
