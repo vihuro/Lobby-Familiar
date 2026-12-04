@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowRight,
+  BarChart3,
   Check,
   CheckCircle2,
   CreditCard,
@@ -18,8 +19,10 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  UserCheck,
   UserPlus,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import type { BankAccountCategory, Transaction } from '../types/finance';
@@ -88,7 +91,16 @@ interface DraftInstallment {
 interface DraftFamilyMember {
   id: string;
   name: string;
+  relationship: string;
   email: string;
+}
+
+interface DetectedHolder {
+  id: string;
+  name: string;
+  entity: 'PF' | 'PJ';
+  sourceFile: string;
+  resolved: boolean;
 }
 
 interface AnalysisBatchSummary {
@@ -100,6 +112,55 @@ interface AnalysisBatchSummary {
   recurringIds: string[];
   accountIds: string[];
   installmentIds: string[];
+  coveredEntities: Array<'PF' | 'PJ'>;
+}
+
+interface AiSummaryMetrics {
+  familyName: string;
+  profileType: WorkspaceProfileType;
+  totalConfirmedBalance: number;
+  pfConfirmedBalance: number;
+  pjConfirmedBalance: number;
+  accountsCount: number;
+  confirmedAccountsCount: number;
+  unconfirmedAccountsCount: number;
+  accountsBreakdown: Array<{
+    label: string;
+    entity: 'PF' | 'PJ';
+    balance: number;
+    balanceConfirmed: boolean;
+  }>;
+  transactionsCount: number;
+  totalIncome: number;
+  totalExpenses: number;
+  netPeriod: number;
+  topExpenseCategories: Array<{
+    category: string;
+    total: number;
+    pct: number;
+  }>;
+  recurringsCount: number;
+  monthlyRecurringExpenses: number;
+  monthlyRecurringIncome: number;
+  installmentsCount: number;
+  monthlyInstallmentsTotal: number;
+  googleAccessCount: number;
+}
+
+interface AiSummaryNarrative {
+  headline: string;
+  narrative: string;
+  balanceExplanation: string;
+  spendingExplanation: string;
+  recurringExplanation: string;
+  familyExplanation: string;
+  highlights: string[];
+  closingQuestion: string;
+}
+
+interface AiSummaryPayload {
+  metrics: AiSummaryMetrics;
+  summary: AiSummaryNarrative;
 }
 
 interface ChatMessage {
@@ -109,10 +170,12 @@ interface ChatMessage {
   quickReplies?: string[];
   attachments?: string[];
   analysisBatch?: AnalysisBatchSummary;
+  holderIdsToClarify?: string[];
+  aiSummary?: AiSummaryPayload;
   showAuthCard?: boolean;
   showUploadCard?: boolean;
+  uploadHint?: string;
   showFamilyCard?: boolean;
-  showReviewCard?: boolean;
 }
 
 interface OnboardingChatScreenProps {
@@ -131,6 +194,16 @@ interface OnboardingChatScreenProps {
 
 const ACCEPTED_EXTENSIONS = '.pdf,.csv,.txt,.png,.jpg,.jpeg,.webp';
 
+const RELATIONSHIP_OPTIONS = [
+  'Esposa',
+  'Marido',
+  'Filho',
+  'Filha',
+  'Mãe',
+  'Pai',
+  'Outro familiar',
+] as const;
+
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -138,7 +211,8 @@ function fileToBase64(file: File): Promise<string> {
       const result = typeof reader.result === 'string' ? reader.result : '';
       resolve(result);
     };
-    reader.onerror = () => reject(new Error(`Não foi possível ler o arquivo "${file.name}".`));
+    reader.onerror = () =>
+      reject(new Error(`Não foi possível ler o arquivo "${file.name}".`));
     reader.readAsDataURL(file);
   });
 }
@@ -149,6 +223,16 @@ function getFirstName(user: User | null): string {
   if (display) return display.split(/\s+/)[0];
   const email = (user.email || '').trim();
   return email ? email.split('@')[0] : '';
+}
+
+function normalizeNameKey(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
@@ -165,6 +249,9 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
   onChangeThemePreference,
 }) => {
   const [stage, setStage] = useState<OnboardingStage>(user ? 'perfil' : 'auth');
+  const [uploadUnlocked, setUploadUnlocked] = useState(false);
+  const [aiSummaryGenerated, setAiSummaryGenerated] = useState(false);
+
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
     if (user) {
       const first = getFirstName(user);
@@ -172,7 +259,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         {
           id: 'welcome-signed-in',
           role: 'assistant',
-          text: `Olá${first ? `, ${first}` : ''}! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua família do zero com você — lendo seus extratos para detectar automaticamente contas fixas e recorrências. Para começar, como você quer chamar o espaço da sua família e vai controlar apenas Pessoa Física (PF) ou também empresa/MEI (PF + PJ)?`,
+          text: `Olá${first ? `, ${first}` : ''}! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua família do zero com você — primeiro entendendo sua rotina, depois analisando os extratos que você enviar para detectar contas fixas e montar um resumo completo antes de abrir o painel.\n\nPara começar: como você quer chamar este espaço e vai controlar apenas Pessoa Física (PF) ou também empresa/MEI (PF + PJ)?`,
           quickReplies: [
             'Só Pessoa Física (PF)',
             'Pessoa Física + Empresa (PF e PJ)',
@@ -184,7 +271,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
       {
         id: 'welcome-guest',
         role: 'assistant',
-        text: 'Olá! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua casa do zero com base na sua rotina e nos seus extratos bancários — organizando contas, lançamentos e detectando automaticamente os gastos recorrentes.',
+        text: 'Olá! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua casa do zero com base na sua rotina e nos extratos que conversarmos — organizando contas, lançamentos, recorrências e acessos da família.',
       },
       {
         id: 'auth-step',
@@ -195,7 +282,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     ];
   });
 
-  // Draft system blueprint being assembled during chat
+  // Draft system blueprint assembled during conversation
   const [familyName, setFamilyName] = useState('');
   const [profileType, setProfileType] = useState<WorkspaceProfileType>('PF');
   const [profileTypeChosen, setProfileTypeChosen] = useState(false);
@@ -205,17 +292,26 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
   const [recurrings, setRecurrings] = useState<DraftRecurring[]>([]);
   const [installments, setInstallments] = useState<DraftInstallment[]>([]);
   const [familyMembers, setFamilyMembers] = useState<DraftFamilyMember[]>([]);
+  const [detectedHolders, setDetectedHolders] = useState<DetectedHolder[]>([]);
+  const [coveredEntities, setCoveredEntities] = useState<Array<'PF' | 'PJ'>>([]);
   const [uploadedFileNames, setUploadedFileNames] = useState<string[]>([]);
 
-  // Inline form inputs
+  // Inline holder clarification state (holderId -> selected relationship + optional email)
+  const [holderDrafts, setHolderDrafts] = useState<
+    Record<string, { relationship: string; email: string }>
+  >({});
+
+  // Inline family form inputs
   const [chatInput, setChatInput] = useState('');
   const [memberNameInput, setMemberNameInput] = useState('');
+  const [memberRelationInput, setMemberRelationInput] = useState('Esposa');
   const [memberEmailInput, setMemberEmailInput] = useState('');
   const [memberError, setMemberError] = useState<string | null>(null);
 
   // Loading & error states
   const [sendingChat, setSendingChat] = useState(false);
   const [analyzingFiles, setAnalyzingFiles] = useState(false);
+  const [generatingSummary, setGeneratingSummary] = useState(false);
   const [buildingSystem, setBuildingSystem] = useState(false);
   const [resettingTest, setResettingTest] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -230,14 +326,15 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     if (!user) {
       greetedUserUidRef.current = null;
       setStage('auth');
+      setUploadUnlocked(false);
       return;
     }
     if (greetedUserUidRef.current !== user.uid) {
       greetedUserUidRef.current = user.uid;
       const first = getFirstName(user);
       setStage('perfil');
+      setUploadUnlocked(false);
       setMessages((prev) => {
-        // Remove auth card flag from previous messages and add greeting
         const cleaned = prev.map((m) =>
           m.showAuthCard ? { ...m, showAuthCard: false } : m
         );
@@ -264,7 +361,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, sendingChat, analyzingFiles]);
+  }, [messages, sendingChat, analyzingFiles, generatingSummary]);
 
   const selectedAccounts = useMemo(
     () => accounts.filter((a) => a.selected),
@@ -278,6 +375,30 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     () => installments.filter((i) => i.selected),
     [installments]
   );
+  const unresolvedHolders = useMemo(
+    () => detectedHolders.filter((h) => !h.resolved),
+    [detectedHolders]
+  );
+  const totalConfirmedBalance = useMemo(
+    () =>
+      selectedAccounts
+        .filter((a) => a.balanceConfirmed)
+        .reduce((sum, a) => sum + a.balance, 0),
+    [selectedAccounts]
+  );
+  const hasAnyConfirmedBalance = useMemo(
+    () => selectedAccounts.some((a) => a.balanceConfirmed),
+    [selectedAccounts]
+  );
+
+  const missingPjForProfile =
+    profileType === 'PF_PJ' &&
+    coveredEntities.includes('PF') &&
+    !coveredEntities.includes('PJ');
+  const missingPfForProfile =
+    profileType === 'PF_PJ' &&
+    coveredEntities.includes('PJ') &&
+    !coveredEntities.includes('PF');
 
   const stepIndex = useMemo(() => {
     if (!user || stage === 'auth') return 1;
@@ -298,9 +419,157 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     ]);
   };
 
+  const upsertFamilyMember = (incoming: {
+    name: string;
+    relationship?: string;
+    email?: string;
+  }) => {
+    const ownerEmail = (user?.email || '').trim().toLowerCase();
+    const cleanEmail = (incoming.email || '').trim().toLowerCase();
+    const validEmail =
+      cleanEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) && cleanEmail !== ownerEmail
+        ? cleanEmail
+        : '';
+    const cleanName =
+      incoming.name.trim() || (validEmail ? validEmail.split('@')[0] : '');
+    const cleanRel = (incoming.relationship || '').trim();
+    if (!cleanName && !validEmail) return;
+
+    const normName = normalizeNameKey(cleanName);
+    setFamilyMembers((prev) => {
+      // Update existing member if same email or matching name
+      const idx = prev.findIndex(
+        (m) =>
+          (validEmail && m.email && m.email.toLowerCase() === validEmail) ||
+          (normName && normalizeNameKey(m.name) === normName)
+      );
+      if (idx >= 0) {
+        const updated = [...prev];
+        updated[idx] = {
+          ...updated[idx],
+          name: cleanName || updated[idx].name,
+          relationship: cleanRel || updated[idx].relationship,
+          email: validEmail || updated[idx].email,
+        };
+        return updated;
+      }
+      if (prev.length >= 9) return prev;
+      return [
+        ...prev,
+        {
+          id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: cleanName,
+          relationship: cleanRel,
+          email: validEmail,
+        },
+      ];
+    });
+  };
+
+  const handleGenerateAiSummary = async (overrides?: {
+    familyNameOverride?: string;
+    profileTypeOverride?: WorkspaceProfileType;
+    familyMembersOverride?: DraftFamilyMember[];
+  }) => {
+    if (!user || generatingSummary || buildingSystem) return;
+    setErrorBanner(null);
+    setGeneratingSummary(true);
+    setStage('revisao');
+
+    const resolvedFamilyName =
+      (overrides?.familyNameOverride ?? familyName).trim() ||
+      (getFirstName(user) ? `Família ${getFirstName(user)}` : 'Lobby Familiar');
+    if (!familyName.trim()) {
+      setFamilyName(resolvedFamilyName);
+    }
+    const resolvedProfileType = overrides?.profileTypeOverride ?? profileType;
+    const resolvedMembers = overrides?.familyMembersOverride ?? familyMembers;
+
+    try {
+      const token = await getIdToken();
+      if (!token) {
+        throw new Error('Sessão expirada. Reconecte sua conta Google.');
+      }
+
+      const res = await fetch('/api/onboarding-summary', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          familyName: resolvedFamilyName,
+          profileType: resolvedProfileType,
+          primaryUserName: user.displayName || getFirstName(user) || 'Você',
+          accounts: selectedAccounts.map((a) => ({
+            label: a.label,
+            entity: a.entity,
+            balance: a.balance,
+            balanceConfirmed: a.balanceConfirmed,
+          })),
+          transactions: transactions.map((t) => ({
+            tipo: t.tipo,
+            cat: t.cat,
+            val: t.val,
+            ent: t.ent,
+          })),
+          recurrings: selectedRecurrings.map((r) => ({
+            desc: r.desc,
+            tipo: r.tipo,
+            val: r.val,
+            diaVencimento: r.diaVencimento,
+          })),
+          installments: selectedInstallments.map((i) => ({
+            cartao: i.cartao,
+            desc: i.desc,
+            valor: i.valor,
+          })),
+          familyMembers: resolvedMembers.map((m) => ({
+            name: m.name,
+            relationship: m.relationship,
+            email: m.email,
+          })),
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          data?.error || 'Não foi possível gerar o resumo da IA agora.'
+        );
+      }
+
+      setAiSummaryGenerated(true);
+      pushAssistantMessage({
+        text: data.summary?.narrative || `Preparei o resumo inicial de ${resolvedFamilyName}:`,
+        aiSummary: {
+          metrics: data.metrics,
+          summary: data.summary,
+        },
+      });
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao gerar o resumo financeiro com a IA.'
+      );
+    } finally {
+      setGeneratingSummary(false);
+    }
+  };
+
   const handleSendMessage = async (overrideText?: string) => {
     const text = (overrideText ?? chatInput).trim();
-    if (!text || !user || sendingChat || analyzingFiles || buildingSystem) return;
+    if (
+      !text ||
+      !user ||
+      sendingChat ||
+      analyzingFiles ||
+      generatingSummary ||
+      buildingSystem
+    ) {
+      return;
+    }
 
     setErrorBanner(null);
     if (!overrideText) setChatInput('');
@@ -339,8 +608,15 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
             accountsCount: selectedAccounts.length,
             transactionsCount: transactions.length,
             recurringsCount: selectedRecurrings.length,
+            coveredEntities,
+            pendingHolders: unresolvedHolders.map((h) => h.name),
+            familyMembers: familyMembers.map((m) => ({
+              name: m.name,
+              relationship: m.relationship,
+              email: m.email,
+            })),
             familyMembersCount: familyMembers.length,
-            userName: getFirstName(user),
+            userName: user.displayName || getFirstName(user),
           },
         }),
       });
@@ -352,11 +628,16 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
 
       // Apply extracted profile details
       const extProfile = data.extractedProfile || {};
+      let nextFamilyName = familyName;
+      let nextProfileType = profileType;
+
       if (typeof extProfile.familyName === 'string' && extProfile.familyName.trim()) {
-        setFamilyName(extProfile.familyName.trim());
+        nextFamilyName = extProfile.familyName.trim();
+        setFamilyName(nextFamilyName);
       }
       if (extProfile.profileType === 'PF' || extProfile.profileType === 'PF_PJ') {
-        setProfileType(extProfile.profileType);
+        nextProfileType = extProfile.profileType;
+        setProfileType(nextProfileType);
         setProfileTypeChosen(true);
       }
       if (Array.isArray(extProfile.banksMentioned) && extProfile.banksMentioned.length > 0) {
@@ -366,25 +647,42 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         });
       }
 
-      // Apply any family members mentioned directly in conversation
+      // Apply any family members (with relationship & optional email) extracted from chat
+      const updatedMembersSnapshot = [...familyMembers];
       if (Array.isArray(data.extractedMembers) && data.extractedMembers.length > 0) {
-        const ownerEmail = (user.email || '').trim().toLowerCase();
-        setFamilyMembers((prev) => {
-          const existing = new Set(prev.map((m) => m.email.toLowerCase()));
-          if (ownerEmail) existing.add(ownerEmail);
-          const added: DraftFamilyMember[] = [];
-          for (const raw of data.extractedMembers) {
-            const email = String(raw.email || '').trim().toLowerCase();
-            if (!email || !email.includes('@') || existing.has(email)) continue;
-            existing.add(email);
-            added.push({
-              id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              name: String(raw.name || '').trim() || email.split('@')[0],
+        for (const raw of data.extractedMembers) {
+          const name = String(raw.name || '').trim();
+          const relationship = String(raw.relationship || '').trim();
+          const email = String(raw.email || '').trim().toLowerCase();
+          upsertFamilyMember({ name, relationship, email });
+          if (name || email) {
+            updatedMembersSnapshot.push({
+              id: `snap-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              name: name || email.split('@')[0],
+              relationship,
               email,
             });
           }
-          return [...prev, ...added].slice(0, 9);
-        });
+        }
+      }
+
+      // Mark any clarified statement holders as resolved
+      if (
+        Array.isArray(data.resolvedHolderNames) &&
+        data.resolvedHolderNames.length > 0
+      ) {
+        const resolvedNorms = data.resolvedHolderNames
+          .map((n: unknown) => normalizeNameKey(String(n || '')))
+          .filter(Boolean);
+        setDetectedHolders((prev) =>
+          prev.map((h) => {
+            const hNorm = normalizeNameKey(h.name);
+            const matched = resolvedNorms.some(
+              (r: string) => hNorm.includes(r) || r.includes(hNorm)
+            );
+            return matched ? { ...h, resolved: true } : h;
+          })
+        );
       }
 
       const nextStage: OnboardingStage =
@@ -396,15 +694,38 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           : stage;
       setStage(nextStage);
 
+      const shouldShowUpload = Boolean(data.requestStatementUpload);
+      if (shouldShowUpload) {
+        setUploadUnlocked(true);
+      }
+
+      const shouldTriggerSummary = Boolean(data.triggerSummary) || nextStage === 'revisao';
+
       pushAssistantMessage({
         text: data.reply,
-        quickReplies: Array.isArray(data.suggestedQuickReplies)
-          ? data.suggestedQuickReplies
-          : undefined,
-        showUploadCard: nextStage === 'extratos',
-        showFamilyCard: nextStage === 'familia',
-        showReviewCard: nextStage === 'revisao',
+        quickReplies:
+          !shouldTriggerSummary && Array.isArray(data.suggestedQuickReplies)
+            ? data.suggestedQuickReplies
+            : undefined,
+        showUploadCard: shouldShowUpload,
+        uploadHint:
+          nextProfileType === 'PF_PJ' &&
+          coveredEntities.includes('PF') &&
+          !coveredEntities.includes('PJ')
+            ? 'Envie agora o extrato PJ (ou outro extrato PF/fatura se quiser)'
+            : undefined,
+        showFamilyCard: nextStage === 'familia' && !shouldTriggerSummary,
       });
+
+      if (shouldTriggerSummary) {
+        setSendingChat(false);
+        await handleGenerateAiSummary({
+          familyNameOverride: nextFamilyName,
+          profileTypeOverride: nextProfileType,
+          familyMembersOverride: updatedMembersSnapshot,
+        });
+        return;
+      }
     } catch (err) {
       setErrorBanner(
         err instanceof Error
@@ -418,10 +739,11 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
 
   const handleFilesSelected = async (fileList: FileList | File[]) => {
     const picked = Array.from(fileList).slice(0, 6);
-    if (picked.length === 0 || !user || analyzingFiles) return;
+    if (picked.length === 0 || !user || analyzingFiles || buildingSystem) return;
 
     setErrorBanner(null);
     setAnalyzingFiles(true);
+    setUploadUnlocked(true);
 
     const names = picked.map((f) => f.name);
     setMessages((prev) => [
@@ -463,6 +785,9 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
             familyName: familyName || `Família ${getFirstName(user)}`,
             profileType,
           },
+          primaryUserName: user.displayName || getFirstName(user) || '',
+          alreadyCoveredEntities: coveredEntities,
+          knownFamilyNames: familyMembers.map((m) => m.name),
           existingTransactions: transactions.slice(-100).map((t) => ({
             data: t.data,
             desc: t.desc,
@@ -491,6 +816,44 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         ? data.detectedInstallments
         : [];
 
+      const batchCovered: Array<'PF' | 'PJ'> = Array.isArray(data.coveredEntities)
+        ? data.coveredEntities.filter(
+            (e: unknown): e is 'PF' | 'PJ' => e === 'PF' || e === 'PJ'
+          )
+        : [];
+
+      if (batchCovered.length > 0) {
+        setCoveredEntities((prev) =>
+          Array.from(new Set([...prev, ...batchCovered]))
+        );
+      }
+
+      // Track any newly detected different account holders (other people)
+      const newDifferentHolders: DetectedHolder[] = [];
+      if (Array.isArray(data.detectedHolders)) {
+        const existingNorms = new Set([
+          ...detectedHolders.map((h) => normalizeNameKey(h.name)),
+          ...familyMembers.map((m) => normalizeNameKey(m.name)),
+        ]);
+        for (let i = 0; i < data.detectedHolders.length; i++) {
+          const raw = data.detectedHolders[i];
+          if (!raw?.isDifferentFromUser || !raw?.name) continue;
+          const norm = normalizeNameKey(String(raw.name));
+          if (!norm || existingNorms.has(norm)) continue;
+          existingNorms.add(norm);
+          newDifferentHolders.push({
+            id: `holder-${Date.now()}-${i}`,
+            name: String(raw.name).trim(),
+            entity: raw.entity === 'PJ' ? 'PJ' : 'PF',
+            sourceFile: String(raw.sourceFile || names[0] || ''),
+            resolved: false,
+          });
+        }
+      }
+      if (newDifferentHolders.length > 0) {
+        setDetectedHolders((prev) => [...prev, ...newDifferentHolders]);
+      }
+
       // Merge accounts avoiding duplicates by normalized label
       const addedAccIds: string[] = [];
       setAccounts((prev) => {
@@ -501,7 +864,6 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           const key = acc.label.trim().toLowerCase();
           const existing = byLabel.get(key);
           if (existing) {
-            // Prefer confirmed balance if the new file has it
             if (acc.balanceConfirmed && !existing.balanceConfirmed) {
               byLabel.set(key, {
                 ...existing,
@@ -526,6 +888,13 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
 
       pushAssistantMessage({
         text: data.reply,
+        quickReplies: Array.isArray(data.suggestedQuickReplies)
+          ? data.suggestedQuickReplies
+          : undefined,
+        holderIdsToClarify:
+          newDifferentHolders.length > 0
+            ? newDifferentHolders.map((h) => h.id)
+            : undefined,
         analysisBatch: {
           fileNames: names,
           accountsCount: newAccounts.length,
@@ -533,8 +902,12 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           recurringsCount: newRecs.length,
           installmentsCount: newInsts.length,
           recurringIds: newRecs.map((r) => r.tempId),
-          accountIds: addedAccIds.length > 0 ? addedAccIds : newAccounts.map((a) => a.tempId),
+          accountIds:
+            addedAccIds.length > 0
+              ? addedAccIds
+              : newAccounts.map((a) => a.tempId),
           installmentIds: newInsts.map((i) => i.tempId),
+          coveredEntities: batchCovered,
         },
       });
     } catch (err) {
@@ -546,25 +919,81 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     }
   };
 
-  const handleGoToFamilyStage = () => {
-    setStage('familia');
+  const handleConfirmHolderAsFamily = (
+    holder: DetectedHolder,
+    relationship: string,
+    email: string
+  ) => {
+    const cleanEmail = email.trim().toLowerCase();
+    upsertFamilyMember({
+      name: holder.name,
+      relationship,
+      email: cleanEmail,
+    });
+    setDetectedHolders((prev) =>
+      prev.map((h) => (h.id === holder.id ? { ...h, resolved: true } : h))
+    );
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `usr-holder-${Date.now()}`,
+        role: 'user',
+        text: cleanEmail
+          ? `Sim, ${holder.name} é da família (${relationship}) — e-mail Google: ${cleanEmail}`
+          : `Sim, ${holder.name} é da família (${relationship}), sem e-mail de acesso por enquanto.`,
+      },
+      {
+        id: `asst-holder-${Date.now()}`,
+        role: 'assistant',
+        text: cleanEmail
+          ? `Anotado! Adicionei ${holder.name} (${relationship}) com acesso compartilhado em ${cleanEmail}.`
+          : `Anotado! Registrei ${holder.name} (${relationship}) na estrutura da família. Se quiser dar acesso depois com o e-mail Google, é só informar na etapa de família.`,
+      },
+    ]);
+  };
+
+  const handleDismissHolderNotFamily = (holder: DetectedHolder) => {
+    setDetectedHolders((prev) =>
+      prev.map((h) => (h.id === holder.id ? { ...h, resolved: true } : h))
+    );
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `usr-holder-no-${Date.now()}`,
+        role: 'user',
+        text: `${holder.name} não faz parte da família.`,
+      },
+      {
+        id: `asst-holder-no-${Date.now()}`,
+        role: 'assistant',
+        text: `Combinado! Não vou incluir ${holder.name} como membro da família.`,
+      },
+    ]);
+  };
+
+  const handleRequestMoreStatementsInChat = (hint?: string) => {
+    setStage('extratos');
+    setUploadUnlocked(true);
     pushAssistantMessage({
-      text: 'Agora me diga: mais alguém da sua família vai acessar este Lobby Familiar junto com você? Basta informar o nome e o e-mail Google da pessoa abaixo (ela entra automaticamente no mesmo espaço ao fazer login), ou seguir só com você por enquanto.',
-      showFamilyCard: true,
+      text:
+        hint ||
+        'Claro! Pode enviar o próximo extrato, fatura ou comprovante aqui embaixo que eu analiso e cruzo com o que já lemos.',
+      showUploadCard: true,
+      uploadHint: hint,
     });
   };
 
-  const handleGoToReviewStage = () => {
-    setStage('revisao');
-    const resolvedFamily =
-      familyName.trim() ||
-      (getFirstName(user) ? `Família ${getFirstName(user)}` : 'Lobby Familiar');
-    if (!familyName.trim()) {
-      setFamilyName(resolvedFamily);
-    }
+  const handleGoToFamilyStage = () => {
+    setStage('familia');
+    const existingNote =
+      familyMembers.length > 0
+        ? `Já registrei ${familyMembers
+            .map((m) => (m.relationship ? `${m.name} (${m.relationship})` : m.name))
+            .join(', ')}. Quer adicionar o e-mail Google de alguém ou incluir mais algum familiar?`
+        : 'Agora me diga: mais alguém da sua família faz parte desse controle ou vai acessar o Lobby Familiar com você? Você pode informar nome, parentesco (marido, esposa, filho, filha...) e o e-mail Google da pessoa abaixo, ou seguir só com você por enquanto.';
     pushAssistantMessage({
-      text: `Tudo pronto para montar o "${resolvedFamily}"! Revise o resumo abaixo e clique em Criar meu Lobby Familiar para abrir o sistema completo com sua base pronta.`,
-      showReviewCard: true,
+      text: existingNote,
+      showFamilyCard: true,
     });
   };
 
@@ -572,16 +1001,21 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     e.preventDefault();
     setMemberError(null);
     const email = memberEmailInput.trim().toLowerCase();
-    const name = memberNameInput.trim() || email.split('@')[0] || '';
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      setMemberError('Informe um e-mail Google válido.');
+    const name = memberNameInput.trim() || (email ? email.split('@')[0] : '');
+    const relationship = memberRelationInput.trim();
+    if (!name && !email) {
+      setMemberError('Informe pelo menos o nome do familiar.');
       return;
     }
-    if (user?.email && email === user.email.trim().toLowerCase()) {
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setMemberError('Informe um e-mail Google válido ou deixe em branco.');
+      return;
+    }
+    if (email && user?.email && email === user.email.trim().toLowerCase()) {
       setMemberError('Seu próprio e-mail já tem acesso como criador do espaço.');
       return;
     }
-    if (familyMembers.some((m) => m.email === email)) {
+    if (email && familyMembers.some((m) => m.email && m.email === email)) {
       setMemberError('Este e-mail já foi adicionado.');
       return;
     }
@@ -589,10 +1023,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
       setMemberError('Limite de até 9 familiares atingido.');
       return;
     }
-    setFamilyMembers((prev) => [
-      ...prev,
-      { id: `mem-${Date.now()}`, name, email },
-    ]);
+    upsertFamilyMember({ name, relationship, email });
     setMemberNameInput('');
     setMemberEmailInput('');
   };
@@ -628,6 +1059,14 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         familyName.trim() ||
         (getFirstName(user) ? `Família ${getFirstName(user)}` : 'Lobby Familiar');
 
+      // Only family members with a valid Google email become shared login invites
+      const membersWithEmail = familyMembers
+        .filter((m) => Boolean(m.email && m.email.includes('@')))
+        .map((m) => ({
+          name: m.relationship ? `${m.name} (${m.relationship})` : m.name,
+          email: m.email,
+        }));
+
       const payload: CompleteOnboardingPayload = emptyStart
         ? {
             familyName: finalFamilyName,
@@ -636,10 +1075,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
             transactions: [],
             recurrings: [],
             installments: [],
-            familyMembers: familyMembers.map((m) => ({
-              name: m.name,
-              email: m.email,
-            })),
+            familyMembers: membersWithEmail,
           }
         : {
             familyName: finalFamilyName,
@@ -682,10 +1118,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
               valor: i.valor,
               fim: i.fim,
             })),
-            familyMembers: familyMembers.map((m) => ({
-              name: m.name,
-              email: m.email,
-            })),
+            familyMembers: membersWithEmail,
           };
 
       await onCompleteOnboarding(payload);
@@ -716,9 +1149,15 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
       setRecurrings([]);
       setInstallments([]);
       setFamilyMembers([]);
+      setDetectedHolders([]);
+      setHolderDrafts({});
+      setCoveredEntities([]);
       setUploadedFileNames([]);
+      setUploadUnlocked(false);
+      setAiSummaryGenerated(false);
       setChatInput('');
       setMemberNameInput('');
+      setMemberRelationInput('Esposa');
       setMemberEmailInput('');
       setMemberError(null);
       if (user) {
@@ -741,7 +1180,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           {
             id: `reset-guest-1-${Date.now()}`,
             role: 'assistant',
-            text: 'Olá! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua casa do zero com base na sua rotina e nos seus extratos bancários.',
+            text: 'Olá! Seja bem-vindo ao Lobby Familiar. Vou montar o sistema financeiro da sua casa do zero com base na sua rotina e nos extratos que conversarmos.',
           },
           {
             id: `reset-guest-2-${Date.now()}`,
@@ -761,11 +1200,15 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
   };
 
   const stepLabels = [
-    { idx: 1, label: 'Conta Google' },
+    { idx: 1, label: 'Google' },
     { idx: 2, label: 'Perfil' },
-    { idx: 3, label: 'Extratos e Recorrências' },
+    { idx: 3, label: 'Extratos' },
     { idx: 4, label: 'Família' },
+    { idx: 5, label: 'Resumo da IA' },
   ];
+
+  const isBusy =
+    sendingChat || analyzingFiles || generatingSummary || buildingSystem;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -797,7 +1240,9 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
             const active = stepIndex === s.idx;
             return (
               <React.Fragment key={s.idx}>
-                {i > 0 && <span className="text-slate-300 dark:text-slate-700">·</span>}
+                {i > 0 && (
+                  <span className="text-slate-300 dark:text-slate-700">·</span>
+                )}
                 <span
                   className={`inline-flex items-center gap-1 whitespace-nowrap ${
                     active
@@ -857,12 +1302,12 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         {/* Chat Column */}
         <section
           className={`lg:col-span-8 flex flex-col bg-white dark:bg-slate-900 rounded-2xl border transition-colors overflow-hidden min-h-[calc(100vh-7.5rem)] max-h-[calc(100vh-7.5rem)] ${
-            isDraggingFiles
+            isDraggingFiles && uploadUnlocked
               ? 'border-indigo-500 ring-2 ring-indigo-500/20'
               : 'border-slate-200 dark:border-slate-800'
           }`}
           onDragOver={(e) => {
-            if (!user) return;
+            if (!user || !uploadUnlocked || isBusy) return;
             e.preventDefault();
             setIsDraggingFiles(true);
           }}
@@ -870,13 +1315,13 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           onDrop={(e) => {
             e.preventDefault();
             setIsDraggingFiles(false);
-            if (!user) return;
+            if (!user || !uploadUnlocked || isBusy) return;
             if (e.dataTransfer.files?.length) {
               handleFilesSelected(e.dataTransfer.files);
             }
           }}
         >
-          {/* Chat Header */}
+          {/* Chat Header — clean, no premature upload CTA */}
           <div className="px-4 sm:px-5 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
@@ -884,27 +1329,13 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
               </div>
               <div className="min-w-0">
                 <h1 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
-                  Assistente de Criação do Sistema
+                  Assistente do Lobby Familiar
                 </h1>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  Converse, envie extratos (PDF, CSV, TXT ou foto) e marque recorrências
+                  Vamos conversar passo a passo até montar e revisar seu sistema financeiro
                 </p>
               </div>
             </div>
-            {user && (
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  disabled={analyzingFiles || buildingSystem}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors whitespace-nowrap disabled:opacity-50"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Enviar extratos</span>
-                  <span className="sm:hidden">Extratos</span>
-                </button>
-              </div>
-            )}
           </div>
 
           {/* Messages Stream */}
@@ -923,8 +1354,8 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                   )}
 
                   <div
-                    className={`max-w-[92%] sm:max-w-[85%] space-y-3 ${
-                      isUser ? 'items-end flex flex-col' : ''
+                    className={`max-w-[94%] sm:max-w-[88%] space-y-3 ${
+                      isUser ? 'items-end flex flex-col' : 'w-full'
                     }`}
                   >
                     <div
@@ -980,46 +1411,164 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                       </div>
                     )}
 
-                    {/* Inline Statement Upload Card */}
+                    {/* Inline Statement Upload Card — shown ONLY when the AI asks for statements */}
                     {msg.showUploadCard && user && (
                       <div className="w-full p-4 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-indigo-300 dark:border-indigo-700/80 space-y-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex items-start gap-2.5">
-                            <div className="w-9 h-9 rounded-lg bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
-                              <FileSpreadsheet className="w-4 h-4" />
-                            </div>
-                            <div>
-                              <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                                Envie extratos bancários ou faturas de cartão
-                              </p>
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                Aceita PDF, CSV, TXT ou print/foto (até 6 arquivos por
-                                vez). Quanto mais meses enviar, mais precisa fica a
-                                detecção de recorrências.
-                              </p>
-                            </div>
+                        <div className="flex items-start gap-2.5">
+                          <div className="w-9 h-9 rounded-lg bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                            <FileSpreadsheet className="w-4 h-4" />
+                          </div>
+                          <div>
+                            <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                              {msg.uploadHint ||
+                                'Envie extratos bancários, faturas ou comprovantes'}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              Aceita PDF, CSV, TXT ou print/foto (até 6 arquivos por
+                              vez). Você também pode arrastar e soltar os arquivos aqui
+                              no chat.
+                            </p>
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            disabled={analyzingFiles}
+                            disabled={isBusy}
                             onClick={() => fileInputRef.current?.click()}
                             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap disabled:opacity-50"
                           >
                             <Upload className="w-3.5 h-3.5" />
-                            Selecionar extratos
+                            {missingPjForProfile
+                              ? 'Enviar extrato PJ ou outro arquivo'
+                              : missingPfForProfile
+                                ? 'Enviar extrato PF ou outro arquivo'
+                                : 'Selecionar extratos'}
                           </button>
                           <button
                             type="button"
-                            disabled={analyzingFiles}
+                            disabled={isBusy}
                             onClick={handleGoToFamilyStage}
                             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
                           >
-                            Não tenho extratos agora
+                            {uploadedFileNames.length > 0
+                              ? 'Já enviei todos, seguir para família'
+                              : 'Não tenho extratos agora'}
                             <ArrowRight className="w-3.5 h-3.5" />
                           </button>
                         </div>
+                      </div>
+                    )}
+
+                    {/* Inline Clarification Card for Different Account Holders Found in Statements */}
+                    {msg.holderIdsToClarify && msg.holderIdsToClarify.length > 0 && (
+                      <div className="space-y-2.5">
+                        {detectedHolders
+                          .filter(
+                            (h) =>
+                              msg.holderIdsToClarify!.includes(h.id) && !h.resolved
+                          )
+                          .map((holder) => {
+                            const draft = holderDrafts[holder.id] || {
+                              relationship: '',
+                              email: '',
+                            };
+                            return (
+                              <div
+                                key={holder.id}
+                                className="w-full p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/60 space-y-3"
+                              >
+                                <div className="flex items-start gap-2.5">
+                                  <UserCheck className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                                      Extrato em nome de {holder.name}
+                                    </p>
+                                    <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                                      Encontrado em {holder.sourceFile}. Essa pessoa faz
+                                      parte da família? Escolha o parentesco abaixo ou
+                                      responda no chat:
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap gap-1.5">
+                                  {RELATIONSHIP_OPTIONS.map((rel) => {
+                                    const active = draft.relationship === rel;
+                                    return (
+                                      <button
+                                        key={rel}
+                                        type="button"
+                                        onClick={() =>
+                                          setHolderDrafts((prev) => ({
+                                            ...prev,
+                                            [holder.id]: {
+                                              relationship: rel,
+                                              email: prev[holder.id]?.email || '',
+                                            },
+                                          }))
+                                        }
+                                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                                          active
+                                            ? 'bg-indigo-600 text-white border-indigo-600'
+                                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                                        }`}
+                                      >
+                                        {rel}
+                                      </button>
+                                    );
+                                  })}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDismissHolderNotFamily(holder)}
+                                    className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                                  >
+                                    Não é da família
+                                  </button>
+                                </div>
+
+                                {draft.relationship && (
+                                  <div className="pt-2 border-t border-amber-200/70 dark:border-amber-800/50 space-y-2">
+                                    <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                      Quer liberar acesso compartilhado para{' '}
+                                      <span className="font-semibold">{holder.name}</span>{' '}
+                                      ({draft.relationship})? O e-mail Google é opcional:
+                                    </p>
+                                    <div className="flex flex-col sm:flex-row gap-2">
+                                      <input
+                                        type="email"
+                                        value={draft.email}
+                                        onChange={(e) =>
+                                          setHolderDrafts((prev) => ({
+                                            ...prev,
+                                            [holder.id]: {
+                                              ...draft,
+                                              email: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        placeholder="E-mail Google (opcional)"
+                                        className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleConfirmHolderAsFamily(
+                                            holder,
+                                            draft.relationship,
+                                            draft.email
+                                          )
+                                        }
+                                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap"
+                                      >
+                                        <Check className="w-3.5 h-3.5" />
+                                        Confirmar {draft.relationship}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                       </div>
                     )}
 
@@ -1030,6 +1579,9 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200/80 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <span className="font-bold text-slate-900 dark:text-slate-100">
                             Leitura concluída
+                            {msg.analysisBatch.coveredEntities.length > 0
+                              ? ` · ${msg.analysisBatch.coveredEntities.join(' + ')}`
+                              : ''}
                           </span>
                           <span className="text-slate-500 dark:text-slate-400 tabular-nums">
                             {msg.analysisBatch.accountsCount} conta(s) ·{' '}
@@ -1042,7 +1594,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                         </div>
 
                         <div className="p-4 space-y-4">
-                          {/* Detected Recurrings (Interactive checkboxes!) */}
+                          {/* Detected Recurrings (Interactive checkboxes) */}
                           {msg.analysisBatch.recurringIds.length > 0 && (
                             <div className="space-y-2">
                               <div className="flex items-center justify-between gap-2">
@@ -1185,23 +1737,28 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                             </div>
                           )}
 
-                          {/* Action footer */}
+                          {/* Contextual Action Footer */}
                           <div className="pt-1 flex flex-wrap items-center gap-2">
                             <button
                               type="button"
-                              disabled={analyzingFiles}
+                              disabled={isBusy}
                               onClick={() => fileInputRef.current?.click()}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 bg-indigo-50/60 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 transition-colors whitespace-nowrap disabled:opacity-50"
                             >
                               <Plus className="w-3.5 h-3.5" />
-                              Enviar outro extrato
+                              {missingPjForProfile
+                                ? 'Enviar extrato PJ'
+                                : missingPfForProfile
+                                  ? 'Enviar extrato PF'
+                                  : 'Enviar outro extrato'}
                             </button>
                             <button
                               type="button"
+                              disabled={isBusy}
                               onClick={handleGoToFamilyStage}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap"
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap disabled:opacity-50"
                             >
-                              Definir quem faz parte da família
+                              Continuar para família
                               <ArrowRight className="w-3.5 h-3.5" />
                             </button>
                           </div>
@@ -1214,7 +1771,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                       <div className="w-full p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
                         <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
                           <UserPlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                          <span>Acesso da família (e-mail Google)</span>
+                          <span>Quem faz parte da família e acessos Google</span>
                         </div>
                         <form
                           onSubmit={handleAddFamilyMember}
@@ -1225,21 +1782,33 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                             value={memberNameInput}
                             onChange={(e) => setMemberNameInput(e.target.value)}
                             placeholder="Nome (ex.: Maria)"
-                            className="sm:col-span-4 px-3 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="sm:col-span-3 px-3 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                           />
+                          <select
+                            value={memberRelationInput}
+                            onChange={(e) => setMemberRelationInput(e.target.value)}
+                            aria-label="Parentesco"
+                            className="sm:col-span-3 px-2.5 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          >
+                            {RELATIONSHIP_OPTIONS.map((rel) => (
+                              <option key={rel} value={rel}>
+                                {rel}
+                              </option>
+                            ))}
+                          </select>
                           <input
                             type="email"
                             value={memberEmailInput}
                             onChange={(e) => setMemberEmailInput(e.target.value)}
-                            placeholder="E-mail Google (ex.: maria@gmail.com)"
-                            className="sm:col-span-5 px-3 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            placeholder="E-mail Google (opcional)"
+                            className="sm:col-span-4 px-3 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                           />
                           <button
                             type="submit"
-                            className="sm:col-span-3 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity whitespace-nowrap"
+                            className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity whitespace-nowrap"
                           >
                             <Plus className="w-3.5 h-3.5" />
-                            Adicionar
+                            Incluir
                           </button>
                         </form>
                         {memberError && (
@@ -1255,18 +1824,25 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                                 key={m.id}
                                 className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                               >
-                                <div className="min-w-0">
+                                <div className="min-w-0 truncate">
                                   <span className="font-semibold text-slate-900 dark:text-slate-100">
                                     {m.name}
                                   </span>
-                                  <span className="text-slate-500 dark:text-slate-400 ml-2">
-                                    {m.email}
+                                  {m.relationship && (
+                                    <span className="text-slate-500 dark:text-slate-400">
+                                      {' '}
+                                      · {m.relationship}
+                                    </span>
+                                  )}
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {' '}
+                                    · {m.email || 'Sem login Google'}
                                   </span>
                                 </div>
                                 <button
                                   type="button"
                                   onClick={() => handleRemoveFamilyMember(m.id)}
-                                  className="p-1 text-slate-400 hover:text-rose-600 transition-colors"
+                                  className="p-1 text-slate-400 hover:text-rose-600 transition-colors shrink-0"
                                   aria-label={`Remover ${m.name}`}
                                 >
                                   <X className="w-3.5 h-3.5" />
@@ -1279,80 +1855,229 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                         <div className="pt-1 flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={handleGoToReviewStage}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap"
+                            disabled={isBusy}
+                            onClick={() => handleGenerateAiSummary()}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap disabled:opacity-50"
                           >
+                            <BarChart3 className="w-3.5 h-3.5" />
                             {familyMembers.length > 0
-                              ? 'Revisar e criar sistema'
-                              : 'Por enquanto só eu — revisar e criar'}
+                              ? 'Ver resumo da IA antes de criar'
+                              : 'Por enquanto só eu — ver resumo da IA'}
                             <ArrowRight className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>
                     )}
 
-                    {/* Inline Final Review & Build Card */}
-                    {msg.showReviewCard && user && (
-                      <div className="w-full p-4 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                            <span>
-                              {familyName ||
-                                (getFirstName(user)
-                                  ? `Família ${getFirstName(user)}`
-                                  : 'Lobby Familiar')}
-                            </span>
+                    {/* Pre-Finalization AI Financial Summary Card */}
+                    {msg.aiSummary && user && (
+                      <div className="w-full rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 overflow-hidden">
+                        {/* Header */}
+                        <div className="px-4 py-3 bg-indigo-50/70 dark:bg-indigo-950/40 border-b border-indigo-100 dark:border-indigo-900/60 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <BarChart3 className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                            <h2 className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                              {msg.aiSummary.summary.headline}
+                            </h2>
                           </div>
-                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                            {profileType === 'PF_PJ'
-                              ? 'Pessoa Física + PJ'
-                              : 'Pessoa Física (PF)'}
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                            {msg.aiSummary.metrics.profileType === 'PF_PJ'
+                              ? 'PF + PJ'
+                              : 'PF'}
                           </span>
                         </div>
 
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
-                          {[
-                            { label: 'Contas', value: selectedAccounts.length },
-                            { label: 'Lançamentos', value: transactions.length },
-                            { label: 'Recorrentes', value: selectedRecurrings.length },
-                            {
-                              label: 'Acessos',
-                              value: 1 + familyMembers.length,
-                            },
-                          ].map((k) => (
-                            <div
-                              key={k.label}
-                              className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70"
-                            >
-                              <p className="text-base font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
-                                {k.value}
-                              </p>
+                        <div className="p-4 space-y-4">
+                          {/* Exact Numeric Metrics Strip */}
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70">
                               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {k.label}
+                                Total em conta
+                              </p>
+                              <p className="text-sm font-extrabold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                                {msg.aiSummary.metrics.confirmedAccountsCount > 0
+                                  ? fmtBRL(
+                                      msg.aiSummary.metrics.totalConfirmedBalance,
+                                      { forceVisible: true }
+                                    )
+                                  : 'A informar'}
                               </p>
                             </div>
-                          ))}
-                        </div>
+                            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70">
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Entradas lidas
+                              </p>
+                              <p className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums mt-0.5">
+                                {fmtBRL(msg.aiSummary.metrics.totalIncome, {
+                                  forceVisible: true,
+                                })}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70">
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Gastos lidos
+                              </p>
+                              <p className="text-sm font-extrabold text-rose-600 dark:text-rose-400 tabular-nums mt-0.5">
+                                {fmtBRL(msg.aiSummary.metrics.totalExpenses, {
+                                  forceVisible: true,
+                                })}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70">
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Fixos / mês
+                              </p>
+                              <p className="text-sm font-extrabold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                                {fmtBRL(
+                                  msg.aiSummary.metrics.monthlyRecurringExpenses,
+                                  { forceVisible: true }
+                                )}
+                              </p>
+                            </div>
+                          </div>
 
-                        <button
-                          type="button"
-                          disabled={buildingSystem}
-                          onClick={() => handleFinishBuild(false)}
-                          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-60"
-                        >
-                          {buildingSystem ? (
-                            <>
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                              Montando seu Lobby Familiar...
-                            </>
-                          ) : (
-                            <>
-                              <Sparkles className="w-4 h-4" />
-                              Criar meu Lobby Familiar
-                            </>
-                          )}
-                        </button>
+                          {/* AI Explanations */}
+                          <div className="space-y-3 text-xs leading-relaxed">
+                            <div className="space-y-1">
+                              <p className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                                <Wallet className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                                Total em conta
+                              </p>
+                              <p className="text-slate-600 dark:text-slate-300">
+                                {msg.aiSummary.summary.balanceExplanation}
+                              </p>
+                            </div>
+
+                            <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                              <p className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                                <BarChart3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                                Como estão seus gastos
+                              </p>
+                              <p className="text-slate-600 dark:text-slate-300">
+                                {msg.aiSummary.summary.spendingExplanation}
+                              </p>
+
+                              {msg.aiSummary.metrics.topExpenseCategories.length > 0 && (
+                                <div className="pt-1 space-y-1.5">
+                                  {msg.aiSummary.metrics.topExpenseCategories.map(
+                                    (cat) => (
+                                      <div key={cat.category} className="space-y-0.5">
+                                        <div className="flex items-baseline justify-between gap-2 text-[11px]">
+                                          <span className="font-medium text-slate-700 dark:text-slate-200 truncate">
+                                            {cat.category}
+                                          </span>
+                                          <span className="tabular-nums text-slate-600 dark:text-slate-300 shrink-0">
+                                            {fmtBRL(cat.total, {
+                                              forceVisible: true,
+                                            })}{' '}
+                                            · {cat.pct}%
+                                          </span>
+                                        </div>
+                                        <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                                          <div
+                                            className="h-full rounded-full bg-indigo-500"
+                                            style={{
+                                              width: `${Math.max(4, Math.min(100, cat.pct))}%`,
+                                            }}
+                                          />
+                                        </div>
+                                      </div>
+                                    )
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                              <p className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                                <Repeat className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                                Recorrências e compromissos fixos
+                              </p>
+                              <p className="text-slate-600 dark:text-slate-300">
+                                {msg.aiSummary.summary.recurringExplanation}
+                              </p>
+                            </div>
+
+                            <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                              <p className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                                <Users className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                                Família e acessos
+                              </p>
+                              <p className="text-slate-600 dark:text-slate-300">
+                                {msg.aiSummary.summary.familyExplanation}
+                              </p>
+                            </div>
+
+                            {msg.aiSummary.summary.highlights.length > 0 && (
+                              <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                                <p className="font-bold text-slate-900 dark:text-slate-100">
+                                  Pontos de atenção da IA
+                                </p>
+                                <ul className="space-y-1 text-slate-600 dark:text-slate-300">
+                                  {msg.aiSummary.summary.highlights.map((item) => (
+                                    <li
+                                      key={item}
+                                      className="flex items-start gap-2"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                      <span>{item}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            <p className="pt-2.5 border-t border-slate-100 dark:border-slate-800 font-medium text-slate-800 dark:text-slate-200">
+                              {msg.aiSummary.summary.closingQuestion}
+                            </p>
+                          </div>
+
+                          {/* Final Confirmation & Adjustments */}
+                          <div className="pt-1 space-y-2">
+                            <button
+                              type="button"
+                              disabled={buildingSystem}
+                              onClick={() => handleFinishBuild(false)}
+                              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-60"
+                            >
+                              {buildingSystem ? (
+                                <>
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                  Montando seu Lobby Familiar...
+                                </>
+                              ) : (
+                                <>
+                                  <Sparkles className="w-4 h-4" />
+                                  Tudo certo — Criar meu Lobby Familiar
+                                </>
+                              )}
+                            </button>
+                            <div className="flex flex-wrap items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  handleRequestMoreStatementsInChat(
+                                    'Pode enviar mais um extrato ou fatura aqui embaixo. Depois eu atualizo o resumo da IA para você.'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                              >
+                                <Upload className="w-3.5 h-3.5" />
+                                Enviar mais um extrato
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={handleGoToFamilyStage}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                Ajustar família
+                              </button>
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     )}
 
@@ -1360,8 +2085,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                     {msg.quickReplies &&
                       msg.quickReplies.length > 0 &&
                       user &&
-                      !sendingChat &&
-                      !analyzingFiles && (
+                      !isBusy && (
                         <div className="flex flex-wrap gap-1.5">
                           {msg.quickReplies.map((qr) => (
                             <button
@@ -1381,15 +2105,17 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
             })}
 
             {/* Busy indicators */}
-            {(sendingChat || analyzingFiles) && (
+            {(sendingChat || analyzingFiles || generatingSummary) && (
               <div className="flex items-start gap-3">
                 <div className="w-7 h-7 rounded-lg bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 </div>
                 <div className="px-4 py-2.5 rounded-2xl rounded-tl-sm bg-slate-50 dark:bg-slate-800/80 border border-slate-200/70 dark:border-slate-700/70 text-xs text-slate-600 dark:text-slate-300">
                   {analyzingFiles
-                    ? 'Lendo seus extratos, identificando contas e analisando padrões de gastos recorrentes...'
-                    : 'Pensando na resposta...'}
+                    ? 'Lendo seus extratos, identificando titulares, contas e padrões de gastos recorrentes...'
+                    : generatingSummary
+                      ? 'Preparando o resumo financeiro da IA com seus gastos, total em conta e recorrências...'
+                      : 'Pensando na resposta...'}
                 </div>
               </div>
             )}
@@ -1412,7 +2138,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
             </div>
           )}
 
-          {/* Chat Composer */}
+          {/* Chat Composer — paperclip ONLY unlocks once the AI asks for statements */}
           <div className="p-3 sm:p-4 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
             <input
               ref={fileInputRef}
@@ -1434,45 +2160,41 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
               }}
               className="flex items-center gap-2"
             >
-              <button
-                type="button"
-                disabled={!user || analyzingFiles || buildingSystem}
-                onClick={() => fileInputRef.current?.click()}
-                title="Anexar extratos bancários ou faturas (PDF, CSV, TXT, imagem)"
-                className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors disabled:opacity-40 shrink-0"
-                aria-label="Anexar extratos"
-              >
-                <Paperclip className="w-4 h-4" />
-              </button>
+              {user && uploadUnlocked && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Anexar extratos bancários ou faturas (PDF, CSV, TXT, imagem)"
+                  className="p-2.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors disabled:opacity-40 shrink-0"
+                  aria-label="Anexar extratos"
+                >
+                  <Paperclip className="w-4 h-4" />
+                </button>
+              )}
 
               <input
                 type="text"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                disabled={!user || sendingChat || analyzingFiles || buildingSystem}
+                disabled={!user || isBusy}
                 placeholder={
                   !user
                     ? 'Vincule sua conta Google acima para conversar...'
                     : stage === 'perfil'
-                      ? 'Ex.: Família Silva, usamos só PF no Nubank e Itaú...'
+                      ? 'Ex.: Família Silva, usamos PF e PJ no Nubank e Itaú...'
                       : stage === 'extratos'
-                        ? 'Envie um extrato no clipe ao lado ou escreva aqui...'
+                        ? 'Responda no chat ou anexe seus extratos no clipe ao lado...'
                         : stage === 'familia'
-                          ? 'Digite nome e e-mail de quem vai acessar ou use o formulário...'
-                          : 'Escreva uma mensagem ou ajuste algum detalhe...'
+                          ? 'Ex.: Minha esposa Maria (maria@gmail.com) ou só eu por enquanto...'
+                          : 'Peça algum ajuste ou clique em Criar meu Lobby Familiar...'
                 }
                 className="flex-1 px-3.5 py-2.5 rounded-xl text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
               />
 
               <button
                 type="submit"
-                disabled={
-                  !user ||
-                  !chatInput.trim() ||
-                  sendingChat ||
-                  analyzingFiles ||
-                  buildingSystem
-                }
+                disabled={!user || !chatInput.trim() || isBusy}
                 className="p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-40 shrink-0"
                 aria-label="Enviar mensagem"
               >
@@ -1532,7 +2254,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                         setProfileTypeChosen(true);
                       }}
                       className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
-                        profileType === pt
+                        profileType === pt && profileTypeChosen
                           ? 'bg-indigo-600 text-white'
                           : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                       }`}
@@ -1542,6 +2264,17 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                   ))}
                 </div>
               </div>
+
+              {hasAnyConfirmedBalance && (
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Total em conta
+                  </span>
+                  <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {fmtBRL(totalConfirmedBalance, { forceVisible: true })}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Live Counters */}
@@ -1595,15 +2328,15 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
               <div className="flex items-center justify-between">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1">
                   <Users className="w-3.5 h-3.5" />
-                  Acesso da família ({user ? 1 + familyMembers.length : 0})
+                  Família ({user ? 1 + familyMembers.length : 0})
                 </p>
-                {user && stage !== 'familia' && (
+                {user && stage !== 'familia' && stage !== 'perfil' && (
                   <button
                     type="button"
                     onClick={handleGoToFamilyStage}
                     className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                   >
-                    + Convidar
+                    + Gerenciar
                   </button>
                 )}
               </div>
@@ -1621,13 +2354,17 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                       className="flex items-center justify-between gap-2"
                     >
                       <span className="truncate">
-                        {m.name} ·{' '}
-                        <span className="text-slate-400">{m.email}</span>
+                        {m.name}
+                        {m.relationship ? ` · ${m.relationship}` : ''}
+                        <span className="text-slate-400">
+                          {' '}
+                          · {m.email || 'sem login'}
+                        </span>
                       </span>
                       <button
                         type="button"
                         onClick={() => handleRemoveFamilyMember(m.id)}
-                        className="text-slate-400 hover:text-rose-500"
+                        className="text-slate-400 hover:text-rose-500 shrink-0"
                         aria-label={`Remover ${m.name}`}
                       >
                         <Trash2 className="w-3 h-3" />
@@ -1642,30 +2379,62 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
               )}
             </div>
 
-            {/* Quick Stage / Finish Controls */}
+            {/* Stage-aware Action Controls — requires AI Summary before final Create */}
             {user && (
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                {aiSummaryGenerated ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleFinishBuild(false)}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-50"
+                    >
+                      {buildingSystem ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          Criando sistema...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5" />
+                          Criar meu Lobby Familiar
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleGenerateAiSummary()}
+                      className="w-full text-center py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50"
+                    >
+                      Atualizar resumo da IA
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isBusy || !profileTypeChosen}
+                    onClick={() => handleGenerateAiSummary()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity disabled:opacity-40"
+                  >
+                    {generatingSummary ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Gerando resumo da IA...
+                      </>
+                    ) : (
+                      <>
+                        <BarChart3 className="w-3.5 h-3.5" />
+                        Ver resumo da IA
+                      </>
+                    )}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  disabled={buildingSystem || analyzingFiles}
-                  onClick={() => handleFinishBuild(false)}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-50"
-                >
-                  {buildingSystem ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Criando sistema...
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" />
-                      Criar meu Lobby Familiar
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={buildingSystem || analyzingFiles}
+                  disabled={isBusy}
                   onClick={() => handleFinishBuild(true)}
                   className="w-full text-center py-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
                 >
