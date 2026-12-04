@@ -65,7 +65,7 @@ export async function reserveStatementQuota(
     if (decision.allowed) {
       tx.set(
         ref,
-        { count: decision.used, month, updatedAt: FieldValue.serverTimestamp() },
+        { count: decision.used, month, email: email.trim().toLowerCase(), updatedAt: FieldValue.serverTimestamp() },
         { merge: true }
       );
     }
@@ -97,4 +97,59 @@ export async function releaseStatementQuota(
       { merge: true }
     );
   });
+}
+
+export type AiFeature = 'receipt' | 'voice' | 'onboarding_chat' | 'statements' | 'summary';
+
+/** Conta uso de cada recurso de IA por conta e mês (para o painel interno). */
+export async function recordFeatureUse(email: string, feature: AiFeature): Promise<void> {
+  const month = currentMonthKey();
+  const ref = usageDb().collection(USAGE_COLLECTION).doc(usageDocId(email, month));
+  await ref.set(
+    {
+      month,
+      email: email.trim().toLowerCase(),
+      features: { [feature]: FieldValue.increment(1) },
+      lastSeenAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
+/** Resumo do mês: contas ativas, extratos analisados e chamadas por recurso. */
+export async function getMonthlyUsageMetrics(month: string) {
+  const snap = await usageDb()
+    .collection(USAGE_COLLECTION)
+    .where('month', '==', month)
+    .get();
+
+  const features: Record<string, number> = {};
+  let statementsAnalyzed = 0;
+  const accounts: Array<{ email: string; statements: number; features: Record<string, number> }> = [];
+
+  snap.forEach((doc) => {
+    const d = doc.data();
+    const accountFeatures: Record<string, number> = {};
+    for (const [key, value] of Object.entries((d.features as Record<string, unknown>) || {})) {
+      const n = Number(value) || 0;
+      accountFeatures[key] = n;
+      features[key] = (features[key] || 0) + n;
+    }
+    const statements = Number(d.count) || 0;
+    statementsAnalyzed += statements;
+    accounts.push({
+      email: typeof d.email === 'string' ? d.email : '(sem e-mail)',
+      statements,
+      features: accountFeatures,
+    });
+  });
+
+  accounts.sort((a, b) => a.email.localeCompare(b.email));
+  return {
+    month,
+    activeAccounts: accounts.length,
+    statementsAnalyzed,
+    aiCallsByFeature: features,
+    accounts,
+  };
 }

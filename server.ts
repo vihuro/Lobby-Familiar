@@ -21,7 +21,14 @@ import {
   onboardingSummaryResponseSchema,
 } from './server/onboardingSchema.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
-import { releaseStatementQuota, reserveStatementQuota } from './server/usageQuota.ts';
+import {
+  currentMonthKey,
+  getMonthlyUsageMetrics,
+  recordFeatureUse,
+  releaseStatementQuota,
+  reserveStatementQuota,
+} from './server/usageQuota.ts';
+import { getFamilyMetrics } from './server/adminMetrics.ts';
 
 dotenv.config();
 
@@ -30,6 +37,13 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+// E-mails com acesso ao painel interno (/api/admin/metrics), separados por vírgula.
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
 const MAX_DECODED_BYTES = 10 * 1024 * 1024; // 10 MB
 
 const ALLOWED_MIME_TYPES = new Set([
@@ -429,6 +443,7 @@ async function startServer() {
       const bankIds = new Set(ctx.bankBalances.map((b) => b.id));
 
       // Carrega o script da IA diretamente do arquivo /prompts/receipt-analyzer.prompt.md
+      void recordFeatureUse(caller.email, 'receipt').catch(() => undefined);
       const systemInstruction = loadPromptFile('receipt-analyzer.prompt.md');
 
       // Serialização compacta tabular para economizar ~60% de tokens de entrada
@@ -912,6 +927,7 @@ async function startServer() {
         })
         .filter((x): x is { role: 'user' | 'assistant'; text: string } => x !== null);
 
+      void recordFeatureUse(caller.email, 'voice').catch(() => undefined);
       const systemInstruction = loadPromptFile('voice-chat-assistant.prompt.md');
       const compactContext = buildCompactSpreadsheetContext(ctx);
       const nonce = createRequestNonce();
@@ -1210,6 +1226,7 @@ async function startServer() {
         .filter(Boolean);
       historyLines.push(`USUÁRIO: ${sanitizeUntrustedText(message, 520)}`);
 
+      void recordFeatureUse(caller.email, 'onboarding_chat').catch(() => undefined);
       const systemInstruction = loadPromptFile('onboarding-assistant.prompt.md');
       const nonce = createRequestNonce();
       const safeConversationBlock = wrapUntrustedBlock(
@@ -1579,6 +1596,7 @@ async function startServer() {
         }
         reservation = { email: caller.email, count: acceptedNames.length };
 
+        void recordFeatureUse(caller.email, 'statements').catch(() => undefined);
         const systemInstruction = loadPromptFile('onboarding-statements.prompt.md');
 
         const response = await ai.models.generateContent({
@@ -1860,6 +1878,30 @@ async function startServer() {
     }
   );
 
+  app.get('/api/admin/metrics', async (req: Request, res: Response) => {
+    const caller = await verifyGoogleBearerToken(req.headers.authorization);
+    if (!caller) {
+      res.status(401).json({ error: 'Sessão Google não autorizada.' });
+      return;
+    }
+    if (!ADMIN_EMAILS.has(caller.email.toLowerCase())) {
+      res.status(403).json({ error: 'Acesso restrito ao painel interno.' });
+      return;
+    }
+    const requested = typeof req.query.month === 'string' ? req.query.month : '';
+    const month = /^\d{4}-\d{2}$/.test(requested) ? requested : currentMonthKey();
+    try {
+      const [usage, families] = await Promise.all([
+        getMonthlyUsageMetrics(month),
+        getFamilyMetrics(),
+      ]);
+      res.json({ usage, families });
+    } catch (err) {
+      console.error('[admin/metrics] falha ao carregar métricas:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Falha ao carregar as métricas.' });
+    }
+  });
+
   app.post('/api/onboarding-summary', async (req: Request, res: Response) => {
     try {
       const caller = await verifyGoogleBearerToken(req.headers.authorization);
@@ -2009,6 +2051,7 @@ async function startServer() {
         googleAccessCount: 1 + familyList.filter((f) => f.hasGoogleAccess).length,
       };
 
+      void recordFeatureUse(caller.email, 'summary').catch(() => undefined);
       const systemInstruction = loadPromptFile('onboarding-summary.prompt.md');
       const nonce = createRequestNonce();
 

@@ -20,7 +20,7 @@ O objetivo é vender o sistema para várias famílias, com isolamento total entr
 1. **Revogação incompleta.** Quando um membro é removido de `memberEmails`, as regras de `get` bloqueiam o acesso, mas a regra de `list` usa `allowedEmails` nos documentos, e essa cópia nunca é atualizada. Um ex-membro continua listando dados. Corrija para que a permissão de listagem seja consistente com a de leitura.
 2. **Não existe entidade de família.** O espaço é o usuário. Crie `families/{familyId}` para que um usuário possa administrar uma família e participar de outra.
 3. **Não existem papéis.** Hoje há só dono e membro, e membro pode apagar tudo. Crie papéis `admin`, `editor` e `viewer`.
-4. **Limites fixos no código.** O limite de 10 e-mails está nas regras. Planos e módulos ativos devem ser controlados por dados, não por constantes.
+4. **Limites fixos no código.** O limite de famílias está em 5 pessoas (incluindo o dono), definido em `MAX_FAMILY_SIZE` no cliente e em `size() <= 5` nas regras (`isValidEmailList`). Planos e módulos ativos devem ser controlados por dados, não por constantes.
 5. **Módulos.** Cada módulo novo exige nova subcoleção e bloco de regras. Crie um registro de módulos por família.
 6. **Sem testes de isolamento.** Os 12 ataques de `security_spec.md` precisam ser testes automatizados com o emulador do Firebase.
 
@@ -68,7 +68,8 @@ Não é preciso guardar `allowedEmails` nos documentos: a permissão passa a ser
 - **Convites:** só `admin` ou o dono cria. O convidado lê e aceita o próprio convite, validando o e-mail verificado e a validade. Ao aceitar, cria `members/{uid}` e marca `acceptedAt`.
 - **Remoção de membro:** apagar `members/{uid}` deve revogar o acesso imediatamente, sem depender de nenhuma cópia nos documentos.
 - **Plano e módulos:** `plan` e `modules` só podem ser escritos pelo servidor (Admin SDK). Clientes não podem alterar.
-- **Coleção `usageMonthly`:** é usada pelo servidor para contar extratos analisados por mês (ID é um hash, não o e-mail). **Clientes não podem ler nem escrever** (regra explícita de negação ou ausência de regra, junto com o padrão de negar tudo).
+- **Coleção `usageMonthly`:** é usada pelo servidor para contar extratos analisados e chamadas de IA por conta e mês. O ID é um hash, mas o documento guarda `email`, `month`, `count`, `features` e `lastSeenAt`. **Clientes não podem ler nem escrever** (apenas o padrão de negar tudo).
+- **Tamanho da família:** `memberEmails` aceita no máximo 5 e-mails (incluindo o dono). Para planos futuros, o limite deve vir de `plan`, não de constante.
 - **Negação padrão:** manter o bloco `match /{document=**} { allow read, write: if false; }`.
 - **Validação de campos:** manter o padrão atual (`hasOnly` e `hasAll`, limites de tamanho, `isValidId`).
 
@@ -98,6 +99,10 @@ Crie testes com o emulador do Firebase (`@firebase/rules-unit-testing`) para:
 10. IDs inválidos são negados.
 11. Listas acima do limite são negadas.
 12. Acesso ao documento de outra família é negado mesmo quando o usuário é membro de uma família.
+
+## Painel interno
+
+O servidor expõe `GET /api/admin/metrics?month=AAAA-MM`, restrito a `ADMIN_EMAILS`. Ele lê `usageMonthly` e `users` pelo Admin SDK e devolve contagens de contas ativas, extratos analisados, chamadas por recurso e distribuição de tamanho das famílias. A coleção `users` não deve ser exposta ao cliente.
 
 ## Não mexer
 
