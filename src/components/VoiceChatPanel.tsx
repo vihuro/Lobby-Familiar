@@ -30,6 +30,7 @@ import {
 import { fmtBRL, HIDDEN_VALUE_MASK } from '../utils/format';
 import { sortTransactionsMostRecentFirst } from '../utils/deduplication';
 import { getFirebaseIdToken } from '../services/googleAuth';
+import { safeParseApiResponse } from '../utils/safeFetchJson';
 
 interface VoiceChatPanelProps {
   defaultMonth: string;
@@ -398,16 +399,18 @@ export const VoiceChatPanel: React.FC<VoiceChatPanelProps> = ({
         }),
       });
 
-      const data = (await res.json().catch(() => null)) as
-        | (VoiceChatApiResponse & { error?: string })
-        | null;
+      const parsedRes = await safeParseApiResponse<VoiceChatApiResponse>(
+        res,
+        'Não foi possível conversar com o assistente agora. Tente novamente.'
+      );
 
-      if (!res.ok || !data) {
+      if (!parsedRes.ok || !parsedRes.data) {
         throw new Error(
-          data?.error ||
+          parsedRes.errorMessage ||
             'Não foi possível conversar com o assistente agora. Tente novamente.'
         );
       }
+      const data = parsedRes.data;
 
       setTurns((prev) => {
         const next = [...prev];

@@ -33,6 +33,7 @@ import {
   ReceiptMatchDecision,
   VoiceChatApplyPlan,
 } from '../types/receipt';
+import { safeParseApiResponse } from '../utils/safeFetchJson';
 import { getFirebaseIdToken } from '../services/googleAuth';
 import {
   findDuplicateTransaction,
@@ -552,15 +553,18 @@ export const ReceiptAnalyzerModal: React.FC<ReceiptAnalyzerModalProps> = ({
             }),
           });
 
-          const data = await res.json().catch(() => null);
-          if (!res.ok) {
+          const parsedRes = await safeParseApiResponse<ReceiptAnalysisResult>(
+            res,
+            'Não foi possível analisar este arquivo agora.'
+          );
+          if (!parsedRes.ok || !parsedRes.data) {
             throw new Error(
-              data?.error ||
+              parsedRes.errorMessage ||
                 'Não foi possível analisar este arquivo agora.'
             );
           }
 
-          const result = data as ReceiptAnalysisResult;
+          const result = parsedRes.data;
           succeededNames.push(sf.file.name);
 
           if (succeededNames.length === 1) {

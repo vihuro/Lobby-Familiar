@@ -22,6 +22,7 @@ interface AuthOnboardingScreenProps {
   onSwitchAccount: () => void;
   onLogout: () => void;
   onRetryConnect: () => void;
+  onStartFirstTimeChat?: () => void;
   themePreference?: ThemePreference;
   isDark?: boolean;
   onChangeThemePreference?: (next: ThemePreference) => void;
@@ -37,6 +38,7 @@ export const AuthOnboardingScreen: React.FC<AuthOnboardingScreenProps> = ({
   onSwitchAccount,
   onLogout,
   onRetryConnect,
+  onStartFirstTimeChat,
   themePreference = 'system',
   isDark = false,
   onChangeThemePreference,
@@ -179,10 +181,20 @@ export const AuthOnboardingScreen: React.FC<AuthOnboardingScreenProps> = ({
                 />
               </div>
 
-              <p className="text-xs text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800 pt-4">
-                Nenhuma planilha externa é necessária — todos os dados ficam
-                salvos diretamente no banco de dados dedicado deste projeto.
-              </p>
+              <div className="border-t border-slate-100 dark:border-slate-800 pt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>
+                  Todos os dados ficam salvos diretamente no banco dedicado da sua família.
+                </span>
+                {onStartFirstTimeChat && (
+                  <button
+                    type="button"
+                    onClick={onStartFirstTimeChat}
+                    className="font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
+                  >
+                    Primeiro acesso? Abrir chat inicial
+                  </button>
+                )}
+              </div>
             </section>
           ) : isLoadingData ? (
             <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 flex flex-col items-center justify-center gap-3 text-center">

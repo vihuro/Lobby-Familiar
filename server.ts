@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   buildCompactSpreadsheetContext,
@@ -333,12 +333,33 @@ const VALID_DECISIONS = new Set([
 ]);
 const VALID_CONFIDENCE = new Set(['alta', 'media', 'baixa']);
 const VALID_TIPOS = new Set(['Receita', 'Despesa', 'Liquidação']);
+const VALID_ONBOARDING_TIPOS = new Set([
+  'Receita',
+  'Despesa',
+  'Transferência',
+  'Aporte / Investimento',
+  'Pagamento Fatura',
+  'Liquidação',
+]);
 const VALID_ENTS = new Set(['PF', 'PJ', 'Neutra']);
+
+function parseModelJson(rawText: string): Record<string, unknown> {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const parsed: unknown = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Model response is not a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
 
 async function startServer() {
   const app = express();
 
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -490,7 +511,7 @@ async function startServer() {
 
       let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
+        parsed = parseModelJson(rawText);
       } catch (parseErr: unknown) {
         console.error(
           '[analyze-receipt] JSON.parse failed:',
@@ -934,7 +955,7 @@ async function startServer() {
 
       let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
+        parsed = parseModelJson(rawText);
       } catch {
         res.status(502).json({
           error: 'Não foi possível interpretar a resposta do assistente. Tente novamente.',
@@ -1215,7 +1236,7 @@ async function startServer() {
 
       let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
+        parsed = parseModelJson(rawText);
       } catch {
         res.status(502).json({
           error: 'Não foi possível interpretar a resposta do assistente. Tente novamente.',
@@ -1547,7 +1568,7 @@ async function startServer() {
 
         let parsed: Record<string, unknown>;
         try {
-          parsed = JSON.parse(rawText) as Record<string, unknown>;
+          parsed = parseModelJson(rawText);
         } catch {
           res.status(502).json({
             error:
@@ -1594,8 +1615,8 @@ async function startServer() {
           .map((raw, idx) => {
             const t =
               raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-            const rawTipo = cleanStr(t.tipo, 24);
-            const tipo = VALID_TIPOS.has(rawTipo) ? rawTipo : 'Despesa';
+            const rawTipo = cleanStr(t.tipo, 28);
+            const tipo = VALID_ONBOARDING_TIPOS.has(rawTipo) ? rawTipo : 'Despesa';
             const rawEnt = cleanStr(t.ent, 16);
             const ent = VALID_ENTS.has(rawEnt) ? rawEnt : 'PF';
             return {
@@ -1974,7 +1995,7 @@ async function startServer() {
 
       let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
+        parsed = parseModelJson(rawText);
       } catch {
         res.status(502).json({
           error: 'Erro ao interpretar o resumo da IA. Tente novamente.',
@@ -2024,6 +2045,57 @@ async function startServer() {
         error: 'Erro ao gerar o resumo financeiro com a IA. Tente novamente.',
       });
     }
+  });
+
+  // Ensure unmatched /api/* routes never fall through to Vite or index.html
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({
+      error: 'Serviço de API não encontrado. Recarregue a página e tente novamente.',
+    });
+  });
+
+  // Always return JSON (never Express HTML error pages) for /api/* errors (e.g. 413 PayloadTooLarge, malformed JSON)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api/')) {
+      next(err);
+      return;
+    }
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errObj =
+      err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
+    const errType = typeof errObj.type === 'string' ? errObj.type : '';
+    const errStatus =
+      typeof errObj.status === 'number'
+        ? errObj.status
+        : typeof errObj.statusCode === 'number'
+          ? errObj.statusCode
+          : 500;
+
+    if (errType === 'entity.too.large' || errStatus === 413) {
+      res.status(413).json({
+        error:
+          'O arquivo ou lote de extratos é grande demais para enviar de uma vez. Tente enviar 1 ou 2 arquivos menores por vez.',
+      });
+      return;
+    }
+
+    if (errType === 'entity.parse.failed' || errStatus === 400) {
+      res.status(400).json({
+        error: 'Os dados enviados estavam incompletos ou inválidos. Tente novamente.',
+      });
+      return;
+    }
+
+    console.error(
+      `[api-error] ${req.method} ${req.path} (status=${errStatus}):`,
+      err instanceof Error ? err.message : err
+    );
+    res.status(500).json({
+      error: 'Erro interno temporário ao processar sua solicitação. Tente novamente.',
+    });
   });
 
   if (!IS_PROD) {
