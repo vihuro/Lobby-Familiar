@@ -2,10 +2,31 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import {execSync} from 'child_process';
 import {defineConfig} from 'vite';
+
+const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8'));
+
+// Commit do build: COMMIT_SHA (se o deploy informar) ou o git local. Vazio se não houver nenhum.
+function resolveCommit(): string {
+  if (process.env.COMMIT_SHA) return process.env.COMMIT_SHA.slice(0, 7);
+  try {
+    return execSync('git rev-parse --short HEAD', {stdio: ['ignore', 'pipe', 'ignore']})
+      .toString()
+      .trim();
+  } catch {
+    return '';
+  }
+}
 
 export default defineConfig(() => {
   return {
+    // Versão exibida no app (src/version.ts). Muda a cada build.
+    define: {
+      __APP_VERSION__: JSON.stringify(pkg.version),
+      __APP_COMMIT__: JSON.stringify(resolveCommit()),
+      __APP_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+    },
     plugins: [
       react(),
       tailwindcss(),

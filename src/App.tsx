@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { BrandMark } from './components/BrandMark';
+import { getVersionLabel } from './version';
 import { User } from 'firebase/auth';
 import {
   BookOpen,
@@ -2081,6 +2082,9 @@ export default function App() {
             <LogOut className="w-3.5 h-3.5 shrink-0" />
             Sair da conta
           </button>
+          <p className="pt-1 text-center text-[10px] text-slate-400 tabular-nums truncate" title="Versão do Lobby Familiar">
+            {getVersionLabel()}
+          </p>
         </div>
       </aside>
 
@@ -2639,6 +2643,9 @@ export default function App() {
                   Sair
                 </button>
               </div>
+              <p className="text-center text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
+                {getVersionLabel()}
+              </p>
             </div>
           </div>
         </div>

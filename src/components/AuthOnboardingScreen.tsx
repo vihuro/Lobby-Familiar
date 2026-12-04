@@ -1,5 +1,6 @@
 import React from 'react';
 import { BrandLogo, BrandMark } from './BrandMark';
+import { getVersionLabel } from '../version';
 import { User } from 'firebase/auth';
 import {
   Database,
@@ -254,6 +255,10 @@ export const AuthOnboardingScreen: React.FC<AuthOnboardingScreenProps> = ({
           )}
         </div>
       </main>
+
+      <footer className="py-4 text-center text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+        Lobby Familiar · {getVersionLabel()}
+      </footer>
     </div>
   );
 };

@@ -84,6 +84,35 @@ Outros scripts:
 - `npm run lint`: verificação de tipos com `tsc --noEmit`.
 - `npm run clean`: remove `dist` e `server.js`.
 
+## Versionamento
+
+A versão fica no `package.json` e segue o formato `MAIOR.MENOR.CORREÇÃO`:
+
+- **CORREÇÃO** (`1.0.0` → `1.0.1`): conserto de erro, sem mudança visível de funcionalidade.
+- **MENOR** (`1.0.0` → `1.1.0`): funcionalidade nova ou mudança visível.
+- **MAIOR** (`1.0.0` → `2.0.0`): mudança grande, como reestruturar o banco de dados.
+
+Para publicar uma versão nova:
+
+1. Anote as mudanças em `CHANGELOG.md`, embaixo de um título com o novo número, e faça commit.
+2. Suba o número com um destes comandos. Ele altera o `package.json`, faz o commit e cria a tag `vX.Y.Z`:
+
+   ```bash
+   npm version patch   # correção
+   npm version minor   # funcionalidade nova
+   npm version major   # mudança grande
+   ```
+
+3. Envie o commit e a tag: `git push --follow-tags`.
+4. Faça o deploy.
+
+**Onde ver a versão publicada:**
+
+- no rodapé da barra lateral, no menu "Mais" do celular e no pé da tela de login, no formato `v1.0.0 · a1b2c3d · 04/12/2026, 14:30` (versão, commit e data e hora do build);
+- em `GET /api/health`, que devolve `version` e `startedAt` (quando o servidor subiu).
+
+O commit só aparece quando o build tem acesso ao git. No Cloud Run (`gcloud run deploy --source`), a pasta `.git` não vai para o build, então aparecem só a versão e a data e hora. Para incluir o commit, defina a variável `COMMIT_SHA` no build.
+
 ## Estrutura do projeto
 
 ```
