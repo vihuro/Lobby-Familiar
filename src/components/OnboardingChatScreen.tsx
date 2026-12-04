@@ -15,6 +15,7 @@ import {
   Plus,
   Repeat,
   RotateCcw,
+  Search,
   Send,
   Sparkles,
   Trash2,
@@ -30,7 +31,20 @@ import type {
   CompleteOnboardingPayload,
   WorkspaceProfileType,
 } from '../services/sqliteClient';
+import {
+  clearGoogleContactsAccessToken,
+  getGoogleContactsAccessToken,
+  requestGoogleContactsAccess,
+} from '../services/googleAuth';
+import {
+  ContactsAuthError,
+  fetchGoogleContactsSuggestions,
+  filterGoogleContactSuggestions,
+  GoogleContactSuggestion,
+  searchGoogleContactsLive,
+} from '../services/googleContacts';
 import { fmtBRL } from '../utils/format';
+import { safeParseApiResponse } from '../utils/safeFetchJson';
 import type { ThemePreference } from '../hooks/useThemePreference';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { ThemeToggle } from './ThemeToggle';
@@ -307,6 +321,16 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
   const [memberRelationInput, setMemberRelationInput] = useState('Esposa');
   const [memberEmailInput, setMemberEmailInput] = useState('');
   const [memberError, setMemberError] = useState<string | null>(null);
+  const [activeFamilyQuery, setActiveFamilyQuery] = useState('');
+
+  // Google Contacts suggestions state (in-memory session token only)
+  const [googleContacts, setGoogleContacts] = useState<GoogleContactSuggestion[]>([]);
+  const [liveSearchContacts, setLiveSearchContacts] = useState<GoogleContactSuggestion[]>([]);
+  const [contactsConnected, setContactsConnected] = useState<boolean>(() =>
+    Boolean(getGoogleContactsAccessToken())
+  );
+  const [loadingContacts, setLoadingContacts] = useState(false);
+  const [contactsError, setContactsError] = useState<string | null>(null);
 
   // Loading & error states
   const [sendingChat, setSendingChat] = useState(false);
@@ -315,10 +339,11 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
   const [buildingSystem, setBuildingSystem] = useState(false);
   const [resettingTest, setResettingTest] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [lastFailedFiles, setLastFailedFiles] = useState<File[] | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const greetedUserUidRef = useRef<string | null>(user ? user.uid : null);
 
   // Transition smoothly when user signs in via the inline Google button
@@ -360,8 +385,200 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
   }, [user]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    requestAnimationFrame(() => {
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: 'smooth',
+      });
+    });
   }, [messages, sendingChat, analyzingFiles, generatingSummary]);
+
+  const loadGoogleContacts = async (accessToken: string, uid: string) => {
+    setLoadingContacts(true);
+    setContactsError(null);
+    try {
+      const list = await fetchGoogleContactsSuggestions(accessToken, uid);
+      setGoogleContacts(list);
+      setContactsConnected(true);
+    } catch (err) {
+      if (err instanceof ContactsAuthError) {
+        clearGoogleContactsAccessToken();
+        setContactsConnected(false);
+        setContactsError(
+          'Permissão dos Contatos do Google expirada. Clique para reconectar.'
+        );
+      } else {
+        setContactsError(
+          'Não foi possível carregar os contatos do Google agora.'
+        );
+      }
+    } finally {
+      setLoadingContacts(false);
+    }
+  };
+
+  // Automatically fetch Google Contacts when signed in and OAuth token is in memory
+  useEffect(() => {
+    if (!user) {
+      setGoogleContacts([]);
+      setLiveSearchContacts([]);
+      setContactsConnected(false);
+      setContactsError(null);
+      return;
+    }
+    const token = getGoogleContactsAccessToken();
+    if (token && googleContacts.length === 0 && !loadingContacts) {
+      void loadGoogleContacts(token, user.uid);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid, stage, detectedHolders.length]);
+
+  // Debounced live People API search when typing >= 2 chars so large contact lists are covered too
+  useEffect(() => {
+    const query = activeFamilyQuery.trim();
+    const token = getGoogleContactsAccessToken();
+    if (!user || !token || query.length < 2) {
+      setLiveSearchContacts([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const remote = await searchGoogleContactsLive(token, query);
+        if (!cancelled) {
+          setLiveSearchContacts(remote);
+        }
+      } catch (err) {
+        if (!cancelled && err instanceof ContactsAuthError) {
+          clearGoogleContactsAccessToken();
+          setContactsConnected(false);
+        }
+      }
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeFamilyQuery, user]);
+
+  const handleConnectGoogleContacts = async () => {
+    if (!user || loadingContacts) return;
+    setLoadingContacts(true);
+    setContactsError(null);
+    try {
+      const token = await requestGoogleContactsAccess(user.email);
+      if (!token) {
+        setContactsError(
+          'Não foi possível obter acesso aos Contatos do Google. Tente novamente.'
+        );
+        setLoadingContacts(false);
+        return;
+      }
+      await loadGoogleContacts(token, user.uid);
+    } catch {
+      setContactsError(
+        'A janela de permissão foi fechada antes de conectar os Contatos do Google.'
+      );
+      setLoadingContacts(false);
+    }
+  };
+
+  const excludedContactEmails = useMemo(() => {
+    const set = new Set<string>();
+    if (user?.email) set.add(user.email.trim().toLowerCase());
+    for (const m of familyMembers) {
+      if (m.email) set.add(m.email.trim().toLowerCase());
+    }
+    return set;
+  }, [user?.email, familyMembers]);
+
+  const combinedGoogleContacts = useMemo(() => {
+    if (liveSearchContacts.length === 0) return googleContacts;
+    const byEmail = new Map<string, GoogleContactSuggestion>();
+    for (const c of googleContacts) byEmail.set(c.email.toLowerCase(), c);
+    for (const c of liveSearchContacts) {
+      const key = c.email.toLowerCase();
+      if (!byEmail.has(key)) byEmail.set(key, c);
+    }
+    return Array.from(byEmail.values());
+  }, [googleContacts, liveSearchContacts]);
+
+  const filteredFamilySuggestions = useMemo(
+    () =>
+      filterGoogleContactSuggestions(
+        combinedGoogleContacts,
+        activeFamilyQuery,
+        excludedContactEmails,
+        6
+      ),
+    [combinedGoogleContacts, activeFamilyQuery, excludedContactEmails]
+  );
+
+  const handlePickContactForFamilyForm = (contact: GoogleContactSuggestion) => {
+    setMemberError(null);
+    upsertFamilyMember({
+      name: contact.name,
+      relationship: memberRelationInput || 'Outro familiar',
+      email: contact.email,
+    });
+    setMemberNameInput('');
+    setMemberEmailInput('');
+    setActiveFamilyQuery('');
+  };
+
+  const handleUpdateFamilyMemberRelationship = (
+    id: string,
+    relationship: string
+  ) => {
+    setFamilyMembers((prev) =>
+      prev.map((m) => (m.id === id ? { ...m, relationship } : m))
+    );
+  };
+
+  const handleContinueFromFamilyCard = () => {
+    const pendingEmail = memberEmailInput.trim().toLowerCase();
+    const pendingName =
+      memberNameInput.trim() ||
+      (pendingEmail ? pendingEmail.split('@')[0] : '');
+
+    if (pendingEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(pendingEmail)) {
+      setMemberError('Informe um e-mail Google válido ou limpe o campo.');
+      return;
+    }
+
+    let nextMembers = familyMembers;
+    if (pendingName || pendingEmail) {
+      const ownerEmail = (user?.email || '').trim().toLowerCase();
+      if (pendingEmail && pendingEmail === ownerEmail) {
+        setMemberError('Seu próprio e-mail já tem acesso como criador do espaço.');
+        return;
+      }
+      const alreadyExists = familyMembers.some(
+        (m) =>
+          (pendingEmail && m.email && m.email.toLowerCase() === pendingEmail) ||
+          (pendingName &&
+            normalizeNameKey(m.name) === normalizeNameKey(pendingName))
+      );
+      if (!alreadyExists && familyMembers.length < 9) {
+        const addedMember: DraftFamilyMember = {
+          id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: pendingName,
+          relationship: memberRelationInput || 'Outro familiar',
+          email: pendingEmail,
+        };
+        nextMembers = [...familyMembers, addedMember];
+        setFamilyMembers(nextMembers);
+      }
+      setMemberNameInput('');
+      setMemberEmailInput('');
+      setActiveFamilyQuery('');
+      setMemberError(null);
+    }
+
+    void handleGenerateAiSummary({ familyMembersOverride: nextMembers });
+  };
 
   const selectedAccounts = useMemo(
     () => accounts.filter((a) => a.selected),
@@ -532,12 +749,16 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
+      const parsedRes = await safeParseApiResponse<{
+        metrics: AiSummaryMetrics;
+        summary: AiSummaryNarrative;
+      }>(res, 'Não foi possível gerar o resumo da IA agora.');
+      if (!parsedRes.ok || !parsedRes.data) {
         throw new Error(
-          data?.error || 'Não foi possível gerar o resumo da IA agora.'
+          parsedRes.errorMessage || 'Não foi possível gerar o resumo da IA agora.'
         );
       }
+      const data = parsedRes.data;
 
       setAiSummaryGenerated(true);
       pushAssistantMessage({
@@ -621,10 +842,16 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'Não foi possível falar com o assistente.');
+      const parsedRes = await safeParseApiResponse<Record<string, any>>(
+        res,
+        'Não foi possível falar com o assistente.'
+      );
+      if (!parsedRes.ok || !parsedRes.data) {
+        throw new Error(
+          parsedRes.errorMessage || 'Não foi possível falar com o assistente.'
+        );
       }
+      const data = parsedRes.data;
 
       // Apply extracted profile details
       const extProfile = data.extractedProfile || {};
@@ -737,27 +964,52 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     }
   };
 
-  const handleFilesSelected = async (fileList: FileList | File[]) => {
+  const handleFilesSelected = async (
+    fileList: FileList | File[],
+    isRetry = false
+  ) => {
     const picked = Array.from(fileList).slice(0, 6);
     if (picked.length === 0 || !user || analyzingFiles || buildingSystem) return;
 
+    const MAX_SINGLE_BYTES = 10 * 1024 * 1024;
+    const MAX_BATCH_BYTES = 16 * 1024 * 1024;
+    const oversized = picked.find((f) => f.size > MAX_SINGLE_BYTES);
+    if (oversized) {
+      setLastFailedFiles(null);
+      setErrorBanner(
+        `O arquivo "${oversized.name}" ultrapassa o limite de 10 MB. Tente exportar um período menor ou um PDF/CSV mais leve.`
+      );
+      return;
+    }
+    const totalRawBytes = picked.reduce((acc, f) => acc + f.size, 0);
+    if (totalRawBytes > MAX_BATCH_BYTES) {
+      setLastFailedFiles(null);
+      setErrorBanner(
+        'O conjunto de arquivos ficou grande demais para enviar de uma só vez (máximo 16 MB por envio). Envie 1 ou 2 extratos por vez.'
+      );
+      return;
+    }
+
     setErrorBanner(null);
+    setLastFailedFiles(null);
     setAnalyzingFiles(true);
     setUploadUnlocked(true);
 
     const names = picked.map((f) => f.name);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `usr-files-${Date.now()}`,
-        role: 'user',
-        text:
-          picked.length === 1
-            ? `Enviei o extrato: ${names[0]}`
-            : `Enviei ${picked.length} extratos para análise`,
-        attachments: names,
-      },
-    ]);
+    if (!isRetry) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `usr-files-${Date.now()}`,
+          role: 'user',
+          text:
+            picked.length === 1
+              ? `Enviei o extrato: ${names[0]}`
+              : `Enviei ${picked.length} extratos para análise`,
+          attachments: names,
+        },
+      ]);
+    }
 
     try {
       const token = await getIdToken();
@@ -798,10 +1050,16 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'Não foi possível analisar os extratos.');
+      const parsedRes = await safeParseApiResponse<Record<string, any>>(
+        res,
+        'Não foi possível analisar os extratos.'
+      );
+      if (!parsedRes.ok || !parsedRes.data) {
+        throw new Error(
+          parsedRes.errorMessage || 'Não foi possível analisar os extratos.'
+        );
       }
+      const data = parsedRes.data;
 
       const newAccounts: DraftAccount[] = Array.isArray(data.accounts)
         ? data.accounts
@@ -911,6 +1169,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         },
       });
     } catch (err) {
+      setLastFailedFiles(picked);
       setErrorBanner(
         err instanceof Error ? err.message : 'Erro ao analisar os arquivos.'
       );
@@ -1136,6 +1395,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     if (resettingTest) return;
     setResettingTest(true);
     setErrorBanner(null);
+    setLastFailedFiles(null);
     try {
       if (user) {
         await onResetAllForTesting();
@@ -1211,9 +1471,9 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
     sendingChat || analyzingFiles || generatingSummary || buildingSystem;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="min-h-[100dvh] lg:h-[100dvh] lg:overflow-hidden flex flex-col bg-[#F8FAFC] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 h-14 bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-4">
+      <header className="sticky top-0 z-30 h-14 shrink-0 bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src="/lobby-familiar-icon.png"
@@ -1298,10 +1558,10 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
       </header>
 
       {/* Main Split Workspace */}
-      <div className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 grid grid-cols-1 lg:grid-cols-12 gap-5 min-h-0">
+      <div className="flex-1 min-h-0 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-5 grid grid-cols-1 lg:grid-cols-12 gap-5 lg:overflow-hidden">
         {/* Chat Column */}
         <section
-          className={`lg:col-span-8 flex flex-col bg-white dark:bg-slate-900 rounded-2xl border transition-colors overflow-hidden min-h-[calc(100vh-7.5rem)] max-h-[calc(100vh-7.5rem)] ${
+          className={`lg:col-span-8 flex flex-col bg-white dark:bg-slate-900 rounded-2xl border transition-colors overflow-hidden h-[calc(100dvh-5.5rem)] lg:h-full min-h-0 ${
             isDraggingFiles && uploadUnlocked
               ? 'border-indigo-500 ring-2 ring-indigo-500/20'
               : 'border-slate-200 dark:border-slate-800'
@@ -1322,7 +1582,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           }}
         >
           {/* Chat Header — clean, no premature upload CTA */}
-          <div className="px-4 sm:px-5 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+          <div className="shrink-0 px-4 sm:px-5 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
                 <Sparkles className="w-4 h-4" />
@@ -1339,7 +1599,10 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
           </div>
 
           {/* Messages Stream */}
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+          <div
+            ref={messagesContainerRef}
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 sm:px-6 py-5 space-y-5"
+          >
             {messages.map((msg) => {
               const isUser = msg.role === 'user';
               return (
@@ -1528,11 +1791,25 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
 
                                 {draft.relationship && (
                                   <div className="pt-2 border-t border-amber-200/70 dark:border-amber-800/50 space-y-2">
-                                    <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                                      Quer liberar acesso compartilhado para{' '}
-                                      <span className="font-semibold">{holder.name}</span>{' '}
-                                      ({draft.relationship})? O e-mail Google é opcional:
-                                    </p>
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                        Quer liberar acesso compartilhado para{' '}
+                                        <span className="font-semibold">{holder.name}</span>{' '}
+                                        ({draft.relationship})? O e-mail Google é opcional:
+                                      </p>
+                                      {!contactsConnected && (
+                                        <button
+                                          type="button"
+                                          disabled={loadingContacts}
+                                          onClick={handleConnectGoogleContacts}
+                                          className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-400 hover:underline whitespace-nowrap"
+                                        >
+                                          {loadingContacts
+                                            ? 'Carregando contatos...'
+                                            : 'Sugerir do Google'}
+                                        </button>
+                                      )}
+                                    </div>
                                     <div className="flex flex-col sm:flex-row gap-2">
                                       <input
                                         type="email"
@@ -1564,6 +1841,58 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                                         Confirmar {draft.relationship}
                                       </button>
                                     </div>
+                                    {contactsConnected &&
+                                      (() => {
+                                        const holderSuggestions =
+                                          filterGoogleContactSuggestions(
+                                            combinedGoogleContacts,
+                                            draft.email.trim() || holder.name,
+                                            excludedContactEmails,
+                                            4
+                                          );
+                                        if (holderSuggestions.length === 0) return null;
+                                        return (
+                                          <div className="rounded-lg border border-amber-200/80 dark:border-amber-800/60 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+                                            {holderSuggestions.map((contact) => (
+                                              <button
+                                                key={contact.id}
+                                                type="button"
+                                                onClick={() =>
+                                                  setHolderDrafts((prev) => ({
+                                                    ...prev,
+                                                    [holder.id]: {
+                                                      ...draft,
+                                                      email: contact.email,
+                                                    },
+                                                  }))
+                                                }
+                                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-left hover:bg-indigo-50/70 dark:hover:bg-indigo-950/40 transition-colors"
+                                              >
+                                                {contact.photoUrl ? (
+                                                  <img
+                                                    src={contact.photoUrl}
+                                                    alt=""
+                                                    referrerPolicy="no-referrer"
+                                                    className="w-6 h-6 rounded-full object-cover shrink-0"
+                                                  />
+                                                ) : (
+                                                  <span className="w-6 h-6 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold flex items-center justify-center shrink-0">
+                                                    {contact.name.charAt(0).toUpperCase()}
+                                                  </span>
+                                                )}
+                                                <div className="min-w-0 flex-1">
+                                                  <p className="text-[11px] font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                                    {contact.name}
+                                                  </p>
+                                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                                    {contact.email}
+                                                  </p>
+                                                </div>
+                                              </button>
+                                            ))}
+                                          </div>
+                                        );
+                                      })()}
                                   </div>
                                 )}
                               </div>
@@ -1769,18 +2098,52 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                     {/* Inline Family Members Card */}
                     {msg.showFamilyCard && user && (
                       <div className="w-full p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
-                        <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
-                          <UserPlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                          <span>Quem faz parte da família e acessos Google</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
+                            <UserPlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                            <span>Quem faz parte da família e acessos Google</span>
+                          </div>
+                          {!contactsConnected ? (
+                            <button
+                              type="button"
+                              disabled={loadingContacts}
+                              onClick={handleConnectGoogleContacts}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-950 border border-indigo-200/80 dark:border-indigo-800/70 transition-colors whitespace-nowrap disabled:opacity-50"
+                            >
+                              {loadingContacts ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Search className="w-3 h-3" />
+                              )}
+                              <span>Ativar sugestões do Google</span>
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium inline-flex items-center gap-1">
+                              <Check className="w-3 h-3" />
+                              Contatos do Google ativos
+                            </span>
+                          )}
                         </div>
+
                         <form
-                          onSubmit={handleAddFamilyMember}
+                          onSubmit={(e) => {
+                            handleAddFamilyMember(e);
+                            setActiveFamilyQuery('');
+                          }}
                           className="grid grid-cols-1 sm:grid-cols-12 gap-2"
                         >
                           <input
                             type="text"
                             value={memberNameInput}
-                            onChange={(e) => setMemberNameInput(e.target.value)}
+                            onChange={(e) => {
+                              setMemberNameInput(e.target.value);
+                              setActiveFamilyQuery(e.target.value);
+                            }}
+                            onFocus={() => {
+                              if (memberNameInput.trim()) {
+                                setActiveFamilyQuery(memberNameInput);
+                              }
+                            }}
                             placeholder="Nome (ex.: Maria)"
                             className="sm:col-span-3 px-3 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                           />
@@ -1799,7 +2162,15 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                           <input
                             type="email"
                             value={memberEmailInput}
-                            onChange={(e) => setMemberEmailInput(e.target.value)}
+                            onChange={(e) => {
+                              setMemberEmailInput(e.target.value);
+                              setActiveFamilyQuery(e.target.value);
+                            }}
+                            onFocus={() => {
+                              if (memberEmailInput.trim()) {
+                                setActiveFamilyQuery(memberEmailInput);
+                              }
+                            }}
                             placeholder="E-mail Google (opcional)"
                             className="sm:col-span-4 px-3 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                           />
@@ -1811,6 +2182,76 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                             Incluir
                           </button>
                         </form>
+
+                        {contactsError && (
+                          <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                            {contactsError}
+                          </p>
+                        )}
+
+                        {/* Live Filtered Google Contacts Suggestions */}
+                        {contactsConnected && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                              <span className="font-medium">
+                                {activeFamilyQuery.trim()
+                                  ? `Sugestões do seu Google para "${activeFamilyQuery.trim()}"`
+                                  : 'Sugestões dos seus Contatos do Google'}
+                              </span>
+                              {loadingContacts && (
+                                <Loader2 className="w-3 h-3 animate-spin text-indigo-500" />
+                              )}
+                            </div>
+
+                            {filteredFamilySuggestions.length > 0 ? (
+                              <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200/80 dark:border-slate-700/80 rounded-lg overflow-hidden bg-slate-50/50 dark:bg-slate-800/30">
+                                {filteredFamilySuggestions.map((contact) => (
+                                  <button
+                                    key={contact.id}
+                                    type="button"
+                                    onClick={() =>
+                                      handlePickContactForFamilyForm(contact)
+                                    }
+                                    className="w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left hover:bg-indigo-50/70 dark:hover:bg-indigo-950/40 transition-colors"
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      {contact.photoUrl ? (
+                                        <img
+                                          src={contact.photoUrl}
+                                          alt=""
+                                          referrerPolicy="no-referrer"
+                                          className="w-7 h-7 rounded-full object-cover shrink-0 border border-slate-200 dark:border-slate-700"
+                                        />
+                                      ) : (
+                                        <span className="w-7 h-7 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center justify-center shrink-0">
+                                          {contact.name.charAt(0).toUpperCase()}
+                                        </span>
+                                      )}
+                                      <div className="min-w-0">
+                                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                          {contact.name}
+                                        </p>
+                                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                          {contact.email}
+                                        </p>
+                                      </div>
+                                    </div>
+                                    <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 shrink-0 whitespace-nowrap">
+                                      + Selecionar
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            ) : (
+                              <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                                {activeFamilyQuery.trim()
+                                  ? 'Nenhum contato encontrado com esse termo — você pode digitar o e-mail completo normalmente.'
+                                  : 'Nenhum contato com e-mail encontrado na sua conta Google.'}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
                         {memberError && (
                           <p className="text-xs text-rose-600 dark:text-rose-400">
                             {memberError}
@@ -1818,54 +2259,93 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                         )}
 
                         {familyMembers.length > 0 && (
-                          <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200/80 dark:border-slate-700/80 rounded-lg">
-                            {familyMembers.map((m) => (
-                              <div
-                                key={m.id}
-                                className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                              >
-                                <div className="min-w-0 truncate">
-                                  <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                    {m.name}
-                                  </span>
-                                  {m.relationship && (
-                                    <span className="text-slate-500 dark:text-slate-400">
-                                      {' '}
-                                      · {m.relationship}
-                                    </span>
-                                  )}
-                                  <span className="text-slate-500 dark:text-slate-400">
-                                    {' '}
-                                    · {m.email || 'Sem login Google'}
-                                  </span>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveFamilyMember(m.id)}
-                                  className="p-1 text-slate-400 hover:text-rose-600 transition-colors shrink-0"
-                                  aria-label={`Remover ${m.name}`}
+                          <div className="space-y-1.5">
+                            <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                              Selecionados para a família ({familyMembers.length})
+                            </p>
+                            <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-indigo-200/80 dark:border-indigo-800/60 bg-indigo-50/30 dark:bg-indigo-950/20 rounded-lg">
+                              {familyMembers.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className="px-3 py-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs"
                                 >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            ))}
+                                  <div className="min-w-0 flex-1">
+                                    <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                      {m.name}
+                                    </p>
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                      {m.email || 'Sem login Google'}
+                                    </p>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <select
+                                      value={m.relationship || 'Outro familiar'}
+                                      onChange={(e) =>
+                                        handleUpdateFamilyMemberRelationship(
+                                          m.id,
+                                          e.target.value
+                                        )
+                                      }
+                                      aria-label={`Parentesco de ${m.name}`}
+                                      className="px-2 py-1 rounded-md text-[11px] font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                    >
+                                      {RELATIONSHIP_OPTIONS.map((rel) => (
+                                        <option key={rel} value={rel}>
+                                          {rel}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveFamilyMember(m.id)}
+                                      className="p-1 text-slate-400 hover:text-rose-600 transition-colors shrink-0"
+                                      aria-label={`Remover ${m.name}`}
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
                           </div>
                         )}
 
-                        <div className="pt-1 flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleGenerateAiSummary()}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap disabled:opacity-50"
-                          >
-                            <BarChart3 className="w-3.5 h-3.5" />
-                            {familyMembers.length > 0
-                              ? 'Ver resumo da IA antes de criar'
-                              : 'Por enquanto só eu — ver resumo da IA'}
-                            <ArrowRight className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        {(() => {
+                          const pendingLabel =
+                            memberNameInput.trim() ||
+                            memberEmailInput.trim().split('@')[0];
+                          const hasPending = Boolean(
+                            memberNameInput.trim() || memberEmailInput.trim()
+                          );
+                          const totalSelected =
+                            familyMembers.length + (hasPending ? 1 : 0);
+
+                          let continueLabel =
+                            'Por enquanto só eu — ver resumo da IA';
+                          if (totalSelected === 1) {
+                            const onlyName =
+                              familyMembers[0]?.name || pendingLabel || 'este contato';
+                            const firstOnly = onlyName.split(/\s+/)[0];
+                            continueLabel = `Seguir com ${firstOnly} e ver resumo da IA`;
+                          } else if (totalSelected > 1) {
+                            continueLabel = `Seguir com ${totalSelected} familiares e ver resumo da IA`;
+                          }
+
+                          return (
+                            <div className="pt-1 flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={handleContinueFromFamilyCard}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap disabled:opacity-50"
+                              >
+                                <BarChart3 className="w-3.5 h-3.5" />
+                                {continueLabel}
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
 
@@ -2081,9 +2561,14 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                       </div>
                     )}
 
-                    {/* Quick-reply buttons */}
+                    {/* Quick-reply buttons (hidden on family card once user selected/typed a member so solo replies don't contradict) */}
                     {msg.quickReplies &&
                       msg.quickReplies.length > 0 &&
+                      !(
+                        msg.showFamilyCard &&
+                        (familyMembers.length > 0 ||
+                          Boolean(memberNameInput.trim() || memberEmailInput.trim()))
+                      ) &&
                       user &&
                       !isBusy && (
                         <div className="flex flex-wrap gap-1.5">
@@ -2119,27 +2604,40 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
                 </div>
               </div>
             )}
-
-            <div ref={messagesEndRef} />
           </div>
 
           {/* Error Banner */}
           {errorBanner && (
-            <div className="mx-4 mb-2 px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-200 flex items-center justify-between gap-2">
-              <span>{errorBanner}</span>
-              <button
-                type="button"
-                onClick={() => setErrorBanner(null)}
-                className="p-0.5 hover:opacity-70"
-                aria-label="Fechar aviso"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+            <div className="shrink-0 mx-4 mb-2 px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-200 flex items-center justify-between gap-2">
+              <span className="min-w-0">{errorBanner}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {lastFailedFiles && lastFailedFiles.length > 0 && !analyzingFiles && (
+                  <button
+                    type="button"
+                    onClick={() => handleFilesSelected(lastFailedFiles, true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-rose-600 hover:bg-rose-700 text-white transition-colors whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Tentar novamente
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorBanner(null);
+                    setLastFailedFiles(null);
+                  }}
+                  className="p-0.5 hover:opacity-70"
+                  aria-label="Fechar aviso"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           )}
 
           {/* Chat Composer — paperclip ONLY unlocks once the AI asks for statements */}
-          <div className="p-3 sm:p-4 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+          <div className="shrink-0 p-3 sm:p-4 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
             <input
               ref={fileInputRef}
               type="file"
@@ -2205,7 +2703,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
         </section>
 
         {/* Live System Blueprint Rail */}
-        <aside className="lg:col-span-4 flex flex-col gap-4">
+        <aside className="lg:col-span-4 flex flex-col gap-4 lg:min-h-0 lg:overflow-y-auto overscroll-contain lg:pr-1">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">

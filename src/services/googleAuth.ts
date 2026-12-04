@@ -95,9 +95,18 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export const GOOGLE_CONTACTS_SCOPES = [
+  'https://www.googleapis.com/auth/contacts.readonly',
+  'https://www.googleapis.com/auth/contacts.other.readonly',
+] as const;
+
+// In-memory only cache for Google OAuth access token (never persisted to storage)
+let cachedGoogleAccessToken: string | null = null;
+
 export interface GoogleSignInOptions {
   loginHint?: string | null;
   forceAccountSelect?: boolean;
+  includeContactsScopes?: boolean;
 }
 
 export const initAuth = (
@@ -108,6 +117,7 @@ export const initAuth = (
     if (user) {
       onSignedIn?.(user);
     } else {
+      cachedGoogleAccessToken = null;
       onSignedOut?.();
     }
   });
@@ -115,8 +125,13 @@ export const initAuth = (
 
 export const googleSignIn = async (
   options?: GoogleSignInOptions
-): Promise<{ user: User }> => {
+): Promise<{ user: User; accessToken: string | null }> => {
   const provider = new GoogleAuthProvider();
+  if (options?.includeContactsScopes !== false) {
+    for (const scope of GOOGLE_CONTACTS_SCOPES) {
+      provider.addScope(scope);
+    }
+  }
   const customParams: Record<string, string> = {};
   if (options?.forceAccountSelect || !options?.loginHint) {
     customParams.prompt = 'select_account';
@@ -125,7 +140,35 @@ export const googleSignIn = async (
   }
   provider.setCustomParameters(customParams);
   const result = await signInWithPopup(auth, provider);
-  return { user: result.user };
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  cachedGoogleAccessToken = credential?.accessToken || null;
+  return { user: result.user, accessToken: cachedGoogleAccessToken };
+};
+
+export const requestGoogleContactsAccess = async (
+  loginHint?: string | null
+): Promise<string | null> => {
+  const provider = new GoogleAuthProvider();
+  for (const scope of GOOGLE_CONTACTS_SCOPES) {
+    provider.addScope(scope);
+  }
+  const customParams: Record<string, string> = {};
+  if (loginHint) {
+    customParams.login_hint = loginHint;
+  }
+  provider.setCustomParameters(customParams);
+  const result = await signInWithPopup(auth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  cachedGoogleAccessToken = credential?.accessToken || null;
+  return cachedGoogleAccessToken;
+};
+
+export const getGoogleContactsAccessToken = (): string | null => {
+  return cachedGoogleAccessToken;
+};
+
+export const clearGoogleContactsAccessToken = (): void => {
+  cachedGoogleAccessToken = null;
 };
 
 export const getFirebaseIdToken = async (
@@ -141,5 +184,6 @@ export const getFirebaseIdToken = async (
 };
 
 export const logout = async (): Promise<void> => {
+  cachedGoogleAccessToken = null;
   await auth.signOut();
 };

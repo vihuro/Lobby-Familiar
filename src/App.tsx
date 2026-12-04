@@ -37,6 +37,7 @@ import {
   Transaction,
 } from './types/finance';
 import { googleSignIn, initAuth, logout } from './services/googleAuth';
+import { clearGoogleContactsCache } from './services/googleContacts';
 import { AccountBalancePayload } from './utils/tablePreview';
 import {
   PENDING_BALANCE_MARKER,
@@ -46,7 +47,12 @@ import {
   VoiceChatApplyPlan,
 } from './types/receipt';
 import { formatActorLabel, isDifferentAuthor } from './utils/auditAuthor';
+import { AuthOnboardingScreen } from './components/AuthOnboardingScreen';
 import { OnboardingChatScreen } from './components/OnboardingChatScreen';
+import {
+  BuildPresentationConfig,
+  SystemBuildPresentation,
+} from './components/SystemBuildPresentation';
 import { LobbyHomeTab } from './components/LobbyHomeTab';
 import { NewTransactionModal } from './components/NewTransactionModal';
 import { NewCommitmentModal } from './components/NewCommitmentModal';
@@ -252,6 +258,16 @@ export default function App() {
   const [isCheckingWorkspace, setIsCheckingWorkspace] = useState(false);
   const [workspaceProfile, setWorkspaceProfile] =
     useState<WorkspaceProfile | null>(null);
+  const [hasLinkedAccount, setHasLinkedAccount] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('lf_has_linked_account') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [forceNewUserChat, setForceNewUserChat] = useState(false);
+  const [buildPresentation, setBuildPresentation] =
+    useState<BuildPresentationConfig | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -297,6 +313,7 @@ export default function App() {
       },
       () => {
         resetWorkspaceSessionCache();
+        clearGoogleContactsCache();
         setUser(null);
         setWorkspaceProfile(null);
         setLiveSheet(null);
@@ -382,6 +399,13 @@ export default function App() {
         setWorkspaceProfile(profile);
         setIsCheckingWorkspace(false);
         if (profile.onboardingCompleted) {
+          setHasLinkedAccount(true);
+          setForceNewUserChat(false);
+          try {
+            localStorage.setItem('lf_has_linked_account', '1');
+          } catch {
+            // ignore storage errors
+          }
           syncDatabase(true).catch(() => {});
         }
       })
@@ -427,6 +451,7 @@ export default function App() {
   const handleLogout = async () => {
     await logout();
     resetWorkspaceSessionCache();
+    clearGoogleContactsCache();
     setUser(null);
     setWorkspaceProfile(null);
     setLiveSheet(null);
@@ -447,19 +472,57 @@ export default function App() {
   const handleCompleteOnboarding = async (
     payload: CompleteOnboardingPayload
   ) => {
-    const profile = await completeOnboardingSetup(payload);
-    setWorkspaceProfile(profile);
-    await syncDatabase(true);
-    setActiveModule('lobby');
-    showNotice(
-      `"${profile.familyName || 'Lobby Familiar'}" criado com sucesso! Tudo pronto para usar.`
-    );
+    setBuildPresentation({
+      familyName: payload.familyName || 'Lobby Familiar',
+      profileType: payload.profileType,
+      accountsCount: payload.accounts.length,
+      transactionsCount: payload.transactions.length,
+      recurringsCount: payload.recurrings.length,
+      installmentsCount: payload.installments.length,
+      accessCount: 1 + payload.familyMembers.length,
+      backendDone: false,
+    });
+    try {
+      const profile = await completeOnboardingSetup(payload);
+      setWorkspaceProfile(profile);
+      setHasLinkedAccount(true);
+      setForceNewUserChat(false);
+      try {
+        localStorage.setItem('lf_has_linked_account', '1');
+      } catch {
+        // ignore storage errors
+      }
+      await syncDatabase(true);
+      setActiveModule('lobby');
+      setBuildPresentation((prev) =>
+        prev
+          ? {
+              ...prev,
+              familyName: profile.familyName || prev.familyName,
+              backendDone: true,
+            }
+          : null
+      );
+      showNotice(
+        `"${profile.familyName || 'Lobby Familiar'}" criado com sucesso! Tudo pronto para usar.`
+      );
+    } catch (err) {
+      setBuildPresentation(null);
+      throw err;
+    }
   };
 
   const handleResetAllForTesting = async () => {
     if (!user) return;
     const freshProfile = await resetWorkspaceForFreshStart();
     setWorkspaceProfile(freshProfile);
+    setHasLinkedAccount(false);
+    setForceNewUserChat(false);
+    try {
+      localStorage.removeItem('lf_has_linked_account');
+    } catch {
+      // ignore storage errors
+    }
     setLiveSheet(null);
     setSqliteStatus(null);
     setActiveModule('lobby');
@@ -1726,6 +1789,16 @@ export default function App() {
     return liveSheet.tabs.find((t) => normalizeText(t.title).includes('plano'));
   }, [liveSheet]);
 
+  // Staged presentation while building and syncing the personalized workspace
+  if (buildPresentation) {
+    return (
+      <SystemBuildPresentation
+        config={buildPresentation}
+        onFinished={() => setBuildPresentation(null)}
+      />
+    );
+  }
+
   // Session / Workspace Boot Gate
   if (isCheckingSession || (user && isCheckingWorkspace)) {
     return (
@@ -1744,7 +1817,28 @@ export default function App() {
     );
   }
 
-  // First-time AI Chat Onboarding Gate (before login OR before completing initial setup)
+  // Returning user who already has a linked account -> show the classic Login screen to continue
+  if (!user && hasLinkedAccount && !forceNewUserChat) {
+    return (
+      <AuthOnboardingScreen
+        user={null}
+        isCheckingSession={false}
+        isLoggingIn={isLoggingIn}
+        isLoadingData={false}
+        authError={authError}
+        onLogin={() => handleLogin()}
+        onSwitchAccount={() => handleLogin({ forceAccountSelect: true })}
+        onLogout={handleLogout}
+        onRetryConnect={() => handleLogin()}
+        onStartFirstTimeChat={() => setForceNewUserChat(true)}
+        themePreference={themePreference}
+        isDark={isDark}
+        onChangeThemePreference={setThemePreference}
+      />
+    );
+  }
+
+  // First-time AI Chat Onboarding Gate (no account linked yet OR signed-in account hasn't completed setup)
   if (!user || !workspaceProfile?.onboardingCompleted) {
     return (
       <OnboardingChatScreen
@@ -1763,44 +1857,25 @@ export default function App() {
     );
   }
 
-  // Signed in & onboarding completed, waiting for Firestore snapshot
+  // Signed in & onboarding completed, loading or reconnecting to Firestore snapshot
   if (!liveSheet) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] dark:bg-slate-950 flex items-center justify-center p-6">
-        <div className="max-w-sm w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
-          <img
-            src="/lobby-familiar-icon.png"
-            alt="Lobby Familiar"
-            className="w-12 h-12 rounded-2xl object-cover mx-auto border border-slate-200 dark:border-slate-800"
-          />
-          <div>
-            <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              {workspaceProfile.familyName || 'Lobby Familiar'}
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {authError || 'Carregando dados da família...'}
-            </p>
-          </div>
-          {authError && (
-            <div className="flex flex-wrap justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => syncDatabase(true)}
-                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
-              >
-                Tentar novamente
-              </button>
-              <button
-                type="button"
-                onClick={handleResetAllForTesting}
-                className="px-3.5 py-2 rounded-lg text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900"
-              >
-                Limpar e refazer início
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
+      <AuthOnboardingScreen
+        user={user}
+        isCheckingSession={false}
+        isLoggingIn={isLoggingIn}
+        isLoadingData={isSyncing || !authError}
+        authError={authError}
+        onLogin={() => handleLogin()}
+        onSwitchAccount={() => handleLogin({ forceAccountSelect: true })}
+        onLogout={handleLogout}
+        onRetryConnect={() => {
+          syncDatabase(true).catch(() => {});
+        }}
+        themePreference={themePreference}
+        isDark={isDark}
+        onChangeThemePreference={setThemePreference}
+      />
     );
   }
 
