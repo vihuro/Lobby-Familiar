@@ -48,7 +48,7 @@ service cloud.firestore {
     // Pillar 5: Bounded array guard (size <= 10 + first-element type & size validation)
     function isValidEmailList(listVal) {
       return listVal is list &&
-        listVal.size() <= 10 &&
+        listVal.size() <= 5 &&  // máximo de 5 pessoas por família (incluindo o dono)
         (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() >= 3 && listVal[0].size() <= 120));
     }
 

@@ -360,6 +360,9 @@ function getCallerEmailLower(): string {
   return (auth.currentUser?.email || '').trim().toLowerCase();
 }
 
+/** Máximo de pessoas por família, incluindo o responsável. */
+export const MAX_FAMILY_SIZE = 5;
+
 function normalizeEmailList(emails: unknown[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -1789,7 +1792,9 @@ export async function syncWorkspaceFamilyMembers(
     if (seen.has(email)) continue;
     seen.add(email);
     sanitizedMembers.push({ name, email });
-    if (sanitizedMembers.length >= 9) break;
+  }
+  if (1 + sanitizedMembers.length > MAX_FAMILY_SIZE) {
+    throw new Error(`Cada família pode ter até ${MAX_FAMILY_SIZE} pessoas, incluindo você.`);
   }
 
   const nextMemberEmails = normalizeEmailList([
