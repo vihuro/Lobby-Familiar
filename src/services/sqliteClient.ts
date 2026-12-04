@@ -591,9 +591,12 @@ async function resolveWorkspaceContext(
           const sharedSnap = await getDoc(sharedRef);
           if (sharedSnap.exists()) {
             const sharedData = sharedSnap.data() as Record<string, unknown>;
-            const sharedEmails = normalizeEmailList(
-              Array.isArray(sharedData.memberEmails) ? sharedData.memberEmails : []
-            );
+            const rawSharedEmails = Array.isArray(sharedData.memberEmails)
+              ? sharedData.memberEmails.filter(
+                  (e): e is string => typeof e === 'string'
+                )
+              : [];
+            const sharedEmails = normalizeEmailList(rawSharedEmails);
             if (sharedEmails.includes(callerEmail)) {
               const ctx: ActiveWorkspaceContext = {
                 callerUid,
@@ -607,7 +610,7 @@ async function resolveWorkspaceContext(
                 ),
                 profileType: normalizeProfileType(sharedData.profileType),
                 onboardingCompleted: true,
-                memberEmails: sharedEmails,
+                memberEmails: rawSharedEmails,
                 familyMembers: [],
                 ownerName: clampStr(inv.ownerName, 100) || undefined,
               };
@@ -648,12 +651,21 @@ async function resolveWorkspaceContext(
       familyName = clampStr(ownData.familyName, 100);
       profileType = normalizeProfileType(ownData.profileType);
       onboardingCompleted = Boolean(ownData.onboardingCompleted);
-      memberEmails = normalizeEmailList([
-        ...(callerEmail ? [callerEmail] : []),
-        ...(Array.isArray(ownData.memberEmails) ? ownData.memberEmails : []),
-      ]);
+      const storedRawEmails = Array.isArray(ownData.memberEmails)
+        ? ownData.memberEmails
+        : [];
+      const storedNormalizedEmails = normalizeEmailList(storedRawEmails);
+      memberEmails =
+        callerEmail && !storedNormalizedEmails.includes(callerEmail)
+          ? normalizeEmailList([callerEmail, ...storedNormalizedEmails])
+          : storedNormalizedEmails;
 
-      if (!hasNewSchema) {
+      const emailsMatchStored =
+        Array.isArray(ownData.memberEmails) &&
+        ownData.memberEmails.length === memberEmails.length &&
+        ownData.memberEmails.every((item, idx) => item === memberEmails[idx]);
+
+      if (!hasNewSchema || !emailsMatchStored) {
         await updateDoc(ownWsRef, {
           familyName,
           profileType,
@@ -1690,7 +1702,7 @@ export async function toggleSqliteAuditNote(
     const nextDone = !currentDone;
     await updateDoc(ref, {
       done: nextDone,
-      status: nextDone ? 'Resolvido' : 'Pendente',
+      status: nextDone ? 'Concluído' : 'Em aberto',
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1808,28 +1820,47 @@ export async function syncWorkspaceFamilyMembers(
     updatedAt: serverTimestamp(),
   });
 
-  // 2. Replace owned familyInvites
+  // 2. Sync owned familyInvites (diff delete / update / create to preserve createdAt immutability)
   const existingInvites = await listOwnedFamilyInvites(ownerId);
+  const existingById = new Map(existingInvites.map((inv) => [inv.id, inv]));
+  const nextInviteIds = new Set<string>();
   const inviteOps: Array<(batch: WriteBatch) => void> = [];
-  for (const inv of existingInvites) {
-    inviteOps.push((batch) => {
-      batch.delete(doc(db, 'familyInvites', inv.id));
-    });
-  }
+
   for (const m of sanitizedMembers) {
     const inviteId = sanitizeDocId(`${ownerId}_${m.email}`, 'inv');
-    inviteOps.push((batch) => {
-      batch.set(doc(db, 'familyInvites', inviteId), {
-        ownerId,
-        ownerName,
-        familyName: ctx.familyName || 'Lobby Familiar',
-        memberName: m.name,
-        email: m.email,
-        role: 'member',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+    nextInviteIds.add(inviteId);
+    if (existingById.has(inviteId)) {
+      inviteOps.push((batch) => {
+        batch.update(doc(db, 'familyInvites', inviteId), {
+          ownerName,
+          familyName: ctx.familyName || 'Lobby Familiar',
+          memberName: m.name,
+          email: m.email,
+          role: 'member',
+          updatedAt: serverTimestamp(),
+        });
       });
-    });
+    } else {
+      inviteOps.push((batch) => {
+        batch.set(doc(db, 'familyInvites', inviteId), {
+          ownerId,
+          ownerName,
+          familyName: ctx.familyName || 'Lobby Familiar',
+          memberName: m.name,
+          email: m.email,
+          role: 'member',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+    }
+  }
+  for (const inv of existingInvites) {
+    if (!nextInviteIds.has(inv.id)) {
+      inviteOps.push((batch) => {
+        batch.delete(doc(db, 'familyInvites', inv.id));
+      });
+    }
   }
   if (inviteOps.length > 0) {
     await commitBatchedOps(inviteOps, 'familyInvites');
@@ -1878,15 +1909,28 @@ export async function completeOnboardingSetup(
     ...sanitizedMembers.map((m) => m.email),
   ]);
 
-  // 1. Update users/{callerUid} FIRST so all subsequent creates satisfy matchesWorkspaceMembers
+  // 1. Create or update users/{callerUid} FIRST so all subsequent creates satisfy matchesWorkspaceMembers
   const wsRef = doc(db, 'users', callerUid);
-  await updateDoc(wsRef, {
-    familyName,
-    profileType,
-    onboardingCompleted: true,
-    memberEmails,
-    updatedAt: serverTimestamp(),
-  });
+  const ownWsSnap = await getDoc(wsRef);
+  if (ownWsSnap.exists()) {
+    await updateDoc(wsRef, {
+      familyName,
+      profileType,
+      onboardingCompleted: true,
+      memberEmails,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    await setDoc(wsRef, {
+      ownerId: callerUid,
+      familyName,
+      profileType,
+      onboardingCompleted: true,
+      memberEmails,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   // Update cache immediately to the owner's workspace
   const freshCtx: ActiveWorkspaceContext = {
@@ -2553,23 +2597,34 @@ export function buildLiveStateFromSqlite(
     done: Boolean(n.done),
   }));
 
-  // Build chronological months from transactions (always guaranteeing at least the current month)
+  // Build chronological months from transactions, always guaranteeing the current month
+  // and upcoming projection months when recurrings or installments exist.
   const nowKey = toCanonicalMonthKey(currentMonthLabel());
+  const addMonthsToKey = (baseKey: string, offset: number): string => {
+    const [y, m] = baseKey.split('-').map(Number);
+    if (!Number.isFinite(y) || !Number.isFinite(m)) return baseKey;
+    const d = new Date(y, m - 1 + offset, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  };
+
   const monthKeys = new Set<string>();
   for (const tx of transactions) {
     if (tx.compKey) monthKeys.add(tx.compKey);
   }
-  if (monthKeys.size === 0 && nowKey) {
+  if (nowKey) {
     monthKeys.add(nowKey);
+    if (recurrings.length > 0 || installments.length > 0) {
+      monthKeys.add(addMonthsToKey(nowKey, 1));
+      monthKeys.add(addMonthsToKey(nowKey, 2));
+    }
   }
 
   const sortedKeys = Array.from(monthKeys).sort();
-  const latestKey = sortedKeys[sortedKeys.length - 1] || nowKey;
 
   const baseProjections: MonthlyProjection[] = sortedKeys.map((key) => {
     const label = monthKeyToLabel(key);
     const tipo: MonthlyProjection['tipo'] =
-      key === nowKey || key === latestKey
+      key === nowKey
         ? 'Em Andamento'
         : key < nowKey
           ? 'Fechado'

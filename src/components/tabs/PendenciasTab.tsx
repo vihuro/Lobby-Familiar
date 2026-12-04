@@ -454,7 +454,7 @@ export const PendenciasTab: React.FC<PendenciasTabProps> = ({
     return (
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center space-y-3">
         <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-          Nenhum mês encontrado na planilha
+          Nenhum mês encontrado no banco de dados
         </p>
         <p className="text-xs text-slate-500 dark:text-slate-400">
           Cadastre seus primeiros lançamentos ou contas fixas para acompanhar o
@@ -694,7 +694,7 @@ export const PendenciasTab: React.FC<PendenciasTabProps> = ({
                         onClick={() =>
                           onRequestDeleteTransaction(item.matchedTx!)
                         }
-                        title="Excluir lançamento manual da planilha"
+                        title="Excluir lançamento manual do banco de dados"
                         aria-label={`Excluir ${item.title}`}
                         className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:hover:text-rose-400 hover:border-rose-200 dark:hover:border-rose-800 transition-colors shrink-0"
                       >
@@ -803,7 +803,7 @@ export const PendenciasTab: React.FC<PendenciasTabProps> = ({
                       {statement.pendingSheetTxs.length === 1
                         ? 'lançamento deste cartão ainda está'
                         : 'lançamentos deste cartão ainda estão'}{' '}
-                      como Pendente na planilha.
+                      como Pendente no banco de dados.
                     </span>
                     <button
                       type="button"
@@ -817,7 +817,7 @@ export const PendenciasTab: React.FC<PendenciasTabProps> = ({
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shrink-0"
                     >
                       <Check className="w-3.5 h-3.5" />
-                      Confirmar na planilha ({statement.pendingSheetTxs.length})
+                      Confirmar no banco ({statement.pendingSheetTxs.length})
                     </button>
                   </div>
                 )}
@@ -1378,7 +1378,7 @@ export const PendenciasTab: React.FC<PendenciasTabProps> = ({
                       onClick={() =>
                         onRequestDeleteTransaction(item.matchedTx!)
                       }
-                      title="Excluir lançamento manual da planilha"
+                      title="Excluir lançamento manual do banco de dados"
                       aria-label={`Excluir ${item.title}`}
                       className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:hover:text-rose-400 hover:border-rose-200 dark:hover:border-rose-800 transition-colors shrink-0"
                     >
@@ -1690,7 +1690,7 @@ export const PendenciasTab: React.FC<PendenciasTabProps> = ({
                     onClick={onOpenAudit}
                     className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/70 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 rounded-lg transition-colors whitespace-nowrap shrink-0"
                   >
-                    Confrontar planilha (Raio-X)
+                    Abrir Auditoria (Raio-X)
                     <ArrowRight className="w-3 h-3" />
                   </button>
                 )}

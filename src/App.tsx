@@ -356,15 +356,20 @@ export default function App() {
         };
         setSqliteStatus(status);
         setLiveSheet((prev) => {
-          if (!prev && nextState.parsed.monthlyProjections.length > 0) {
-            const currentIdx = nextState.parsed.monthlyProjections.findIndex(
+          const projections = nextState.parsed.monthlyProjections;
+          if (projections.length > 0) {
+            const currentIdx = projections.findIndex(
               (m) => m.tipo === 'Em Andamento'
             );
-            setActiveMonthIdx(
-              currentIdx >= 0
-                ? currentIdx
-                : nextState.parsed.monthlyProjections.length - 1
-            );
+            const fallbackIdx =
+              currentIdx >= 0 ? currentIdx : projections.length - 1;
+            if (!prev) {
+              setActiveMonthIdx(fallbackIdx);
+            } else {
+              setActiveMonthIdx((idx) =>
+                idx < 0 || idx >= projections.length ? fallbackIdx : idx
+              );
+            }
           }
           return nextState;
         });
@@ -748,6 +753,7 @@ export default function App() {
       origem: strAt(9) || originalTx?.origem || 'MANUAL',
       recurringId: originalTx?.recurringId,
       obs: strAt(10),
+      autor: originalTx?.autor,
       actor: currentUserLabel,
     });
     await syncDatabase(true);
@@ -1084,6 +1090,8 @@ export default function App() {
       via: strAt(conv.updatedValues, 7) || plan.viaLabel || conv.existing.via,
       status: strAt(conv.updatedValues, 8) || 'Confirmado',
       origem: 'EXPORTADO',
+      recurringId: conv.existing.recurringId,
+      autor: conv.existing.autor,
       obs: strAt(conv.updatedValues, 10),
     }));
 
@@ -1169,6 +1177,8 @@ export default function App() {
             via: item.via || existing.via,
             status: resolvedStatus,
             origem: resolvedOrigem,
+            recurringId: existing.recurringId,
+            autor: existing.autor,
             obs: combinedObs,
           });
           updatedTxIds.add(existing.id);
@@ -1406,6 +1416,8 @@ export default function App() {
             via: item.via || existing.via,
             status: 'Pendente',
             origem: 'MANUAL',
+            recurringId: existing.recurringId,
+            autor: existing.autor,
             obs: obsParts.join(' · '),
           });
           continue;
