@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { BrandMark } from './BrandMark';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   CheckCircle2,
@@ -155,11 +156,7 @@ export const SystemBuildPresentation: React.FC<SystemBuildPresentationProps> = (
           className="flex flex-col items-center text-center space-y-3"
         >
           <div className="relative">
-            <img
-              src="/lobby-familiar-icon.png"
-              alt="Lobby Familiar"
-              className="w-16 h-16 rounded-2xl object-cover border border-slate-200 dark:border-slate-800"
-            />
+            <BrandMark className="w-20 h-20" />
             <span
               className={`absolute -bottom-1.5 -right-1.5 w-6 h-6 rounded-full border-2 border-[#F8FAFC] dark:border-slate-950 flex items-center justify-center transition-colors duration-500 ${
                 isFinal

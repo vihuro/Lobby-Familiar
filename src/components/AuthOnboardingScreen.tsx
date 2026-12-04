@@ -1,4 +1,5 @@
 import React from 'react';
+import { BrandLogo, BrandMark } from './BrandMark';
 import { User } from 'firebase/auth';
 import {
   Database,
@@ -48,12 +49,7 @@ export const AuthOnboardingScreen: React.FC<AuthOnboardingScreenProps> = ({
       {/* Minimal Header */}
       <header className="h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 flex items-center justify-between gap-4 transition-colors">
         <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
-          <img
-            src="/lobby-familiar-icon.png"
-            alt="Lobby Familiar"
-            referrerPolicy="no-referrer"
-            className="w-9 h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 bg-[#F5F5F3] shrink-0"
-          />
+          <BrandMark className="w-10 h-10" />
           <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Lobby Familiar
           </span>
@@ -91,6 +87,7 @@ export const AuthOnboardingScreen: React.FC<AuthOnboardingScreenProps> = ({
       <main className="flex-1 max-w-6xl w-full mx-auto px-6 py-10 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
         {/* Left Context Column */}
         <div className="lg:col-span-5 space-y-6">
+          <BrandLogo markClassName="w-24 h-24 sm:w-28 sm:h-28" textClassName="text-xl sm:text-2xl" />
           <div className="space-y-3">
             <p className="text-xs font-semibold text-indigo-700 dark:text-indigo-400">
               Central compartilhada da família
