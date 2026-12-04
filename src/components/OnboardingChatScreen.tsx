@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { BrandMark } from './BrandMark';
 import type { User } from 'firebase/auth';
 import {
   ArrowRight,
@@ -1494,11 +1495,7 @@ export const OnboardingChatScreen: React.FC<OnboardingChatScreenProps> = ({
       {/* Top Bar */}
       <header className="sticky top-0 z-30 h-14 shrink-0 bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5 min-w-0">
-          <img
-            src="/lobby-familiar-icon.png"
-            alt="Lobby Familiar"
-            className="w-8 h-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-          />
+          <BrandMark className="w-9 h-9" />
           <div className="min-w-0">
             <p className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
               Lobby Familiar
