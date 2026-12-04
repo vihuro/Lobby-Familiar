@@ -21,6 +21,7 @@ import {
   onboardingSummaryResponseSchema,
 } from './server/onboardingSchema.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
+import { releaseStatementQuota, reserveStatementQuota } from './server/usageQuota.ts';
 
 dotenv.config();
 
@@ -1357,6 +1358,7 @@ async function startServer() {
   app.post(
     '/api/onboarding-analyze-statements',
     async (req: Request, res: Response) => {
+      let reservation: { email: string; count: number } | null = null;
       try {
         const caller = await verifyGoogleBearerToken(req.headers.authorization);
         if (!caller) {
@@ -1566,6 +1568,16 @@ async function startServer() {
             .filter(Boolean)
             .join('\n'),
         });
+
+        const quota = await reserveStatementQuota(caller.email, acceptedNames.length);
+        if (!quota.allowed) {
+          res.status(429).json({
+            error: `Limite mensal atingido: você já analisou ${quota.used} de ${quota.limit} extratos neste mês. O limite renova no próximo mês.`,
+            quota: { used: quota.used, limit: quota.limit, month: quota.month },
+          });
+          return;
+        }
+        reservation = { email: caller.email, count: acceptedNames.length };
 
         const systemInstruction = loadPromptFile('onboarding-statements.prompt.md');
 
@@ -1824,6 +1836,11 @@ async function startServer() {
           `[onboarding-analyze-statements] error (status=${status}):`,
           err instanceof Error ? err.message : err
         );
+        if (reservation) {
+          await releaseStatementQuota(reservation.email, reservation.count).catch((releaseErr) =>
+            console.error('[usage] falha ao devolver extratos reservados:', releaseErr)
+          );
+        }
         if (status === 429) {
           res.status(429).json({
             error: 'Limite temporário de análises atingido. Aguarde alguns segundos e tente novamente.',
