@@ -4,7 +4,7 @@ Responsáveis definidos em `README.md` → "Divisão de responsabilidades". O AI
 
 | ID | Tarefa | Responsável | Status | Arquivo |
 |----|--------|-------------|--------|---------|
-| 001 | Reestruturar o banco para `families/{familyId}` com papéis e migração | Claude | A FAZER | tarefas/tarefa-001.md |
+| 001 | Reestruturar o banco para `families/{familyId}` com papéis e migração | AI Studio (executada antes da divisão); revisão: Claude | AGUARDANDO REVISÃO | tarefas/tarefa-001.md |
 | 002 | Validar contador de extratos e métricas com o Firestore real | AI Studio | A FAZER | tarefas/tarefa-002.md |
 | 003 | Verificar migração de famílias com mais de 5 pessoas | AI Studio | A FAZER | tarefas/tarefa-003.md |
 
