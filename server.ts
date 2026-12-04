@@ -35,6 +35,16 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Versão publicada (package.json) e início do processo, expostos em /api/health.
+const APP_VERSION: string = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8')).version || '';
+  } catch {
+    return '';
+  }
+})();
+const SERVER_STARTED_AT = new Date().toISOString();
+
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 // E-mails com acesso ao painel interno (/api/admin/metrics), separados por vírgula.
@@ -377,7 +387,7 @@ async function startServer() {
   app.use(express.json({ limit: '35mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({ ok: true, version: APP_VERSION, startedAt: SERVER_STARTED_AT });
   });
 
   app.post('/api/analyze-receipt', async (req: Request, res: Response) => {
