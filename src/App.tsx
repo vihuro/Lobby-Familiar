@@ -671,6 +671,8 @@ export default function App() {
         recurringId: meta?.recurringId,
         obs: strAt(10),
         actor: currentUserLabel,
+        // Importação de planilha mantém o comportamento anterior, sem a checagem de duplicidade.
+        allowDuplicate: true,
       });
     }
     await syncDatabase(true);
@@ -1633,23 +1635,32 @@ export default function App() {
           : []),
       ],
       onConfirm: async () => {
-        await createSqliteTransaction('', {
-          data: todayFormatted,
-          comp: monthLabel,
-          desc: rec.desc,
-          tipo: rec.tipo,
-          cat: rec.cat || 'Outros',
-          val: rec.val,
-          ent: entNorm,
-          via: rec.via || 'Conta Corrente',
-          status: 'Confirmado',
-          origem: 'MANUAL',
-          recurringId: rec.id,
-          obs: rec.obs
-            ? `Recorrente · ${rec.obs}`
-            : 'Quitado via Contas do Mês',
-          actor: currentUserLabel,
-        });
+        try {
+          await createSqliteTransaction('', {
+            data: todayFormatted,
+            comp: monthLabel,
+            desc: rec.desc,
+            tipo: rec.tipo,
+            cat: rec.cat || 'Outros',
+            val: rec.val,
+            ent: entNorm,
+            via: rec.via || 'Conta Corrente',
+            status: 'Confirmado',
+            origem: 'MANUAL',
+            recurringId: rec.id,
+            obs: rec.obs
+              ? `Recorrente · ${rec.obs}`
+              : 'Quitado via Contas do Mês',
+            actor: currentUserLabel,
+          });
+        } catch (err) {
+          // Não registra de novo um pagamento que já aparece no banco.
+          if (err instanceof Error && err.name === 'DuplicateTransactionError') {
+            showNotice(`Não registrei "${rec.desc}" de novo. ${err.message}`);
+            return;
+          }
+          throw err;
+        }
         let settledLinkedCount = 0;
         if (pendingCardTxs.length > 0) {
           await bulkSqliteTransactions('', {
