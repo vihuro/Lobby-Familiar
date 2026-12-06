@@ -53,6 +53,7 @@ import {
 import {
   findDuplicateTransaction,
   normalizeBrDate,
+  type DuplicateMatchResult,
 } from '../utils/deduplication';
 import {
   normCatEnum,
@@ -1491,6 +1492,20 @@ export async function fetchSqliteState(
   };
 }
 
+/**
+ * Lançado quando já existe um lançamento confirmado parecido com o que está sendo criado.
+ * A tela mostra o motivo ao usuário; passe `allowDuplicate: true` para salvar mesmo assim.
+ */
+export class DuplicateTransactionError extends Error {
+  readonly match: DuplicateMatchResult;
+
+  constructor(match: DuplicateMatchResult) {
+    super(match.reason);
+    this.name = 'DuplicateTransactionError';
+    this.match = match;
+  }
+}
+
 export async function createSqliteTransaction(
   _accessToken: string,
   payload: Record<string, unknown>
@@ -1501,6 +1516,27 @@ export async function createSqliteTransaction(
   const id = sanitizeDocId(payload.id, 'tx');
   const docPath = financePath(familyId, 'transactions', id);
   const fields = buildTransactionDocFields(familyId, payload);
+
+  if (payload.allowDuplicate !== true) {
+    const snap = await fetchSqliteState();
+    const existingTxs = buildLiveStateFromSqlite(snap).parsed.transactions;
+    // Ignora o próprio ID: um reenvio do mesmo lançamento não é duplicata.
+    const others = existingTxs.filter((t) => t.id !== id);
+    const dup = findDuplicateTransaction(
+      {
+        data: fields.data,
+        comp: fields.comp,
+        desc: fields.desc,
+        tipo: fields.tipo,
+        val: fields.val,
+        via: fields.via,
+      },
+      others,
+      { onlyConfirmed: true }
+    );
+    if (dup) throw new DuplicateTransactionError(dup);
+  }
+
   try {
     await setDoc(financeDocRef(familyId, 'transactions', id), {
       ...fields,
