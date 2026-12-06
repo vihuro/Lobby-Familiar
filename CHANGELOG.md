@@ -2,6 +2,11 @@
 
 Cada versão publicada ganha uma seção aqui. Como subir a versão: veja "Versionamento" no `README.md`.
 
+## 1.1.0 (06/12/2026)
+
+- Lançamento único: aviso quando já existe um lançamento confirmado parecido (valor, data e descrição), antes de salvar. Não salva de novo uma conta fixa já registrada.
+- Importação de planilha segue como antes.
+
 ## 1.0.0 (04/12/2026)
 
 Primeira versão numerada.
